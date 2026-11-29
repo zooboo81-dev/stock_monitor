@@ -1,0 +1,10 @@
+# 元大銀行對帳單同步：整個資料夾不上 GitHub（設定檔指到密碼，PDF、清單、紀錄含個資）
+# 只保留下面明確列出的程式碼方便備份（不用 *.py 整批放行：臨時寫的除錯檔不可以跟著上去）
+*
+!.gitignore
+!parse_yuanta.py
+!match_yuanta.py
+!sync_yuanta.py
+!selftest_yuanta.py
+!執行同步.bat
+!requirements.txt

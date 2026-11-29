@@ -99,6 +99,24 @@ tssco_sync/*
 !tssco_sync/create_task.ps1
 !tssco_sync/requirements.txt
 
+# 其他對帳單同步資料夾的第二道防線：它們各自有白名單（資料夾裡的 .gitignore），
+# 這裡再寫一次——萬一那個檔被刪掉或改壞，設定檔、PDF、紀錄還是上不去。要多放行一個檔，兩邊都要加。
+sinopac_sync/*
+!sinopac_sync/.gitignore
+!sinopac_sync/parse_sinopac.py
+!sinopac_sync/sync_sinopac.py
+!sinopac_sync/selftest_parse.py
+!sinopac_sync/執行同步.bat
+!sinopac_sync/requirements.txt
+yuanta_sync/*
+!yuanta_sync/.gitignore
+!yuanta_sync/parse_yuanta.py
+!yuanta_sync/match_yuanta.py
+!yuanta_sync/sync_yuanta.py
+!yuanta_sync/selftest_yuanta.py
+!yuanta_sync/執行同步.bat
+!yuanta_sync/requirements.txt
+
 # 本機準時跑（local_runner.py）的執行狀態與紀錄：只跟這台電腦有關，不上 GitHub
 data/local_runner_state.json
 data/local_runner.log
