@@ -198,6 +198,14 @@ DEFAULT_JOBS = [
         alert_title="⚠️ 基金淨值沒抓到",
         alert_body="基金淨值快照這次沒更新成功（公會網站連不上，或頁面格式改了）。"
                    "戰情室「更新本月數字」的基金帶入先用上次的淨值（有標日期）。把這則訊息給 Claude 看就能查。"),
+    # 持倉對帳提醒（2026-12-02，起因：一筆買進有進對帳單、portfolio.csv 漏改，停損警示跟著少算）：
+    # 台新憑單（21:30 同步）＋永豐月對帳單（08:20／21:10）vs portfolio.csv，有新的不一致才推（同一組只推一次）。
+    # 只讀檔、不連網；狀態在 data/trades（不進版控）→ commit 清單是空的；沙盒沒有對帳單檔會直接正常結束。
+    Job("holdings_check", "持倉對帳提醒", [["holdings_check.py"]], [],
+        "chore: holdings check", times=["08:40", "21:50"], catchup_min=120,
+        trading_day_only=False, alert_after=2, alert_silent=True,
+        alert_title="⚠️ 持倉對帳提醒沒跑成",
+        alert_body="比對「券商對帳單 vs 系統持倉」這次讀檔失敗（不是持倉不一致）。把這則訊息給 Claude 看就能查。"),
 ]
 
 
