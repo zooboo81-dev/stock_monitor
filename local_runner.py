@@ -20,7 +20,10 @@
 
 失敗與恢復（2026-11-24 起）：
   工作失敗 → 推「⚠️ 台股排程失敗」；之後重跑成功 → 再推「✅ 已恢復」，你就知道不用處理了。
-  同一項一天最多推 3 次失敗（時好時壞也不會一直吵）。
+  同一項一天最多推 3 次失敗（時好時壞也不會一直吵；被 Windows 擋下、之後變成程式自己的錯時補推的「更正」不算在內）。
+  被 Windows「智慧型應用程式控制」擋下（2026-12-04 起）：一開跑就被擋的那一輪不算失敗，5 分鐘後（下一輪）再試，
+  最多試 1 小時（也不超過補跑時限，盤前的工作最晚試到 09:00）；期限到了還被擋才算一次失敗，
+  推播寫明是 Windows 擋的（細節見 SAC_MARKS 那段）。
   每天 07:00、20:00 還會跑「排程試跑」（job_selftest.py）：程式、持股、設定有改過（或滿 7 天）就在沙盒
   ＋怪資料把每一項跑一遍，到時候會當掉的先推「🧪」提醒；什麼都沒改的話幾秒就跳過。
 
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -92,6 +96,7 @@ class Job:
     alert_body: str = ""             # 失敗推播的開頭說明（空白＝「這台電腦跑「…」失敗」）
     alert_silent: bool = False       # 失敗／恢復推播不響（只進通知列表）
     selftest: bool = True            # False＝排程試跑（job_selftest）不跑這項（要連信箱、吃個資檔的工作）
+    sac_retry: bool = True           # 被 Windows 智慧型應用程式控制擋下 → 不算失敗、下一輪再試（見 SAC_MARKS 那段）
 
 
 _INTRADAY_FILES = ["data/intraday_state.json", "data/trailing_state.json"]
@@ -138,6 +143,7 @@ DEFAULT_JOBS = [
     Job("selftest", "排程試跑（事先抓會當掉的程式）", [["job_selftest.py", "--canary"]], [],
         "chore: selftest", times=["07:00", "20:00"], catchup_min=30, trading_day_only=False,
         timeout=2400, alert_after=2, alert_silent=True,
+        sac_retry=False,             # 它是替別的工作試跑：輸出裡的「被擋」是別項的，不是它自己的
         alert_title="🧪 台股排程試跑：有工作到時候會失敗",
         alert_body="還沒真的出事——是排程時間之前先在沙盒試跑抓到的。把這則訊息給 Claude 看就能修。"),
     # 國泰美股（複委託）對帳單：Gmail → PDF → 入帳 CSV＋核對（cathay_sync\，資料都不進版控，所以 commit 清單是空的）。
@@ -223,6 +229,19 @@ def _hm(s: str) -> time:
     return time(int(h), int(m))
 
 
+def _int(v) -> int:
+    """狀態檔裡的次數（被手改成字串、空的 → 當 0，不能讓整輪出錯）"""
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _after(a, b) -> bool:
+    """時間 a 晚於 b（兩個都是存在狀態檔裡的時間字串；看不懂、格式對不上 → 當作不是）"""
+    try:
+        return datetime.fromisoformat(str(a)) > datetime.fromisoformat(str(b))
+    except (TypeError, ValueError):
+        return False
+
+
 def _read_json(p: Path, default):
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -291,6 +310,9 @@ def load_jobs() -> list:
     """程式內建時刻表 ＋ data/local_schedule.json 的覆寫（開關、時間）"""
     cfg = _read_json(CONFIG_FILE, {})
     over = cfg.get("jobs", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(over, dict):               # 被改成清單、字串 → 全部用內建值（不然每一輪都當掉、整個排程停擺）
+        log(f"⚠️ 設定檔 {CONFIG_FILE.name} 的 jobs 看不懂（要是 {{\"工作代號\": {{...}}}} 的樣子），全部用內建值")
+        over = {}
     jobs = []
     for j in DEFAULT_JOBS:
         o = over.get(j.key, {}) if isinstance(over.get(j.key, {}), dict) else {}
@@ -314,17 +336,37 @@ def load_state() -> dict:
     st = _read_json(STATE_FILE, {})
     if not isinstance(st, dict):
         st = {}
-    st.setdefault("jobs", {})
-    st.setdefault("sync", {})
-    st.setdefault("alerts", {})
+    for k in ("jobs", "sync", "alerts"):        # 被手改成看不懂的樣子 → 換成空的，不能讓每一輪都當掉
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    for js in st["jobs"].values():
+        # 12-04 晚換版前留下的被擋紀錄（那時還沒有 blocked_streak）→ 當作這一串全是被擋（跟換版前的說法一樣）
+        if isinstance(js, dict) and isinstance(js.get("last_blocked"), dict) and "blocked_streak" not in js:
+            js["blocked_streak"] = _int(js.get("fail_streak"))
     return st
+
+
+def _done_of(st: dict, key: str, day: str) -> dict:
+    """這個工作這一天哪些時刻跑過（狀態檔被手改成看不懂的樣子 → 換成空的重新記，不能讓整輪當掉）"""
+    js = st["jobs"].get(key)
+    if not isinstance(js, dict):
+        js = st["jobs"][key] = {}
+    alld = js.get("done")
+    if not isinstance(alld, dict):
+        alld = js["done"] = {}
+    d = alld.get(day)
+    if not isinstance(d, dict):
+        d = alld[day] = {}
+    return d
 
 
 def save_state(st: dict) -> None:
     keep = {(date.today() - timedelta(days=i)).isoformat() for i in range(4)}
     for js in st["jobs"].values():
-        js["done"] = {d: v for d, v in js.get("done", {}).items() if d in keep}
-    st["alerts"] = {k: v for k, v in st["alerts"].items() if v in keep}
+        if isinstance(js, dict):                 # 被手改壞的那一項不動（跑到它時 run_job 會換掉），不能讓存檔當掉
+            alld = js.get("done")
+            js["done"] = {d: v for d, v in alld.items() if d in keep} if isinstance(alld, dict) else {}
+    st["alerts"] = {k: v for k, v in st["alerts"].items() if isinstance(v, str) and v in keep}
     _write_json(STATE_FILE, st)
 
 
@@ -406,26 +448,118 @@ def alert_once(st: dict, key: str, title: str, body: str) -> bool:
     return True
 
 
+# 這一輪排程（tick）幾點開始、是不是還在開頭結算被擋的時刻（sac_sweep）：推播講「今天還會不會再跑」要用（見 _more_today）
+_TICK = {"t0": None, "sweeping": False}
+
+
+def _more_today(job: "Job", js: dict, now: datetime) -> bool:
+    """這個工作今天之後還會不會再跑：從「下一次有機會跑」的時間看，還有沒到的時刻、或還在補跑時限內又還沒用完的時刻
+    （每 N 分鐘型看那時還在不在區間內）。「下一次」是：
+    - 每輪開頭結算被擋的時刻時推（sac_sweep，還沒跑工作）→ 就是這一輪（還在等重試、還沒到期的時刻接著就會跑）
+    - 跑完工作才推 → 這一輪開始之後的下一格。排程照格線叫：每 5 分的 :20 秒（00:00:20、00:05:20…，見
+      create_runner_task.ps1）；電腦醒來補叫的那一輪不在格線上，下一格可能幾秒後就到，不能用「這一輪開始＋5 分」。
+      每 N 分鐘型：這一輪用掉的那一段（區間代號）裡不會再跑，從下一段開始之後的那一格算。
+      推播時已經過了「這一輪開始之後的第一格」10 秒以上（這一輪跑很久）→ 就當成「現在」（每 N 分鐘型：現在和下一段
+      開始取晚的）：電腦醒著的話那一格被鎖擋掉，但如果是這一輪中途電腦睡著、那一格是睡著時錯過的，醒來會補叫
+      （StartWhenAvailable），這一輪一結束就可能再跑；分不出來，寧可說還會再試（原始版一律這樣說），不能說「不會再補跑」
+      結果又跑（12-05 第八輪審查；第九輪改看第一格：每 N 分鐘型的區段沒對齊 5 分鐘時，睡過的那格可能在下一段開始之前）
+    - 手動 run（不是排程叫的）→ 現在：手動 run 拿著鎖跑完才推播，排程最早也在這之後（以前用現在＋5 分，等重試的時刻
+      剛好在這 5 分鐘內到期、下一格其實還來得及的話，會說「不會再補跑」結果又跑；12-05 第九輪審查）
+    補跑時限、區間結束是整分，排程在 :20 多秒叫，那一格永遠輪不到（12-05 第六、七輪審查）"""
+    t0 = _TICK.get("t0")
+    if _TICK.get("sweeping"):
+        nxt = now
+    elif isinstance(t0, datetime):
+        nxt = t0.replace(minute=t0.minute - t0.minute % 5, second=20, microsecond=0)     # 這一輪所在那一格
+        nb = t0
+        if job.every_min:                 # 下一段的開始（跟 due_slots 的區間代號同一套算法）
+            m = t0.hour * 60 + t0.minute
+            nb = datetime.combine(t0.date(), time()) + timedelta(minutes=(m // job.every_min + 1) * job.every_min)
+        g1 = nxt if nxt > t0 else nxt + timedelta(minutes=5)      # 這一輪開始之後的第一格
+        while nxt <= t0 or nxt < nb:
+            nxt += timedelta(minutes=5)
+        if g1 + timedelta(seconds=10) <= now:
+            nxt = max(now, nb)            # 這一輪跑的時候已經過了第一格（見上面說明）
+    else:
+        nxt = now
+    if nxt.date() != now.date():
+        return False
+    if job.every_min:
+        return bool(job.window) and nxt.time() <= _hm(job.window[1])
+    day = now.date().isoformat()
+    alld = js.get("done") if isinstance(js.get("done"), dict) else {}
+    done = alld.get(day)
+    done = done if isinstance(done, dict) else {}
+    for t in job.times:
+        at = datetime.combine(now.date(), _hm(t))
+        if nxt > at + timedelta(minutes=job.catchup_min):
+            continue
+        v = done.get(t)
+        if v == "ok" or (isinstance(v, int) and v >= job.max_attempts):
+            continue
+        if _sac_waiting(v) and _sac_expired(job, day, t, v, nxt) and _sac_used(job, v) >= job.max_attempts:
+            continue                      # 等重試的時刻下一輪開頭就到期、結算成「用完」
+        return True
+    return False
+
+
 def alert_job_failed(job: "Job", js: dict) -> None:
     """工作失敗推播：一次出事推一則（隔天還沒好會再提醒）；修好推過「已恢復」後再壞才會再推；
-    一天最多 MAX_FAIL_ALERTS_PER_DAY 則，時好時壞也不會一直吵"""
+    一天最多 MAX_FAIL_ALERTS_PER_DAY 則，時好時壞也不會一直吵。
+    例外：今天推的是「被 Windows 擋下、不用處理」，之後變成程式自己的錯 → 再推一則更正。更正不受每天上限、
+    也不佔額度（同一段出事只佔 1 則，跟原本一樣；不然後面真正的錯會被擠掉沒推）。最壞一天 3 則＋3 則更正"""
     today = date.today().isoformat()
-    if js.get("alerted") == today:
+    lb = js.get("last_blocked")
+    pure = isinstance(lb, dict) and _int(js.get("blocked_streak")) >= _int(js.get("fail_streak"))
+    correct = js.get("alerted") == today and js.get("alerted_sac") == today and not pure
+    if js.get("alerted") == today and not correct:
         return
     cnt = js.get("alert_count") if isinstance(js.get("alert_count"), dict) else {}
-    n = int(cnt.get(today, 0) or 0)
-    if n >= MAX_FAIL_ALERTS_PER_DAY:
+    n = _int(cnt.get(today))
+    if n >= MAX_FAIL_ALERTS_PER_DAY and not correct:     # 更正不受上限：不然當天最後一則會停在「不用處理」
         return
     title = job.alert_title or f"⚠️ 台股排程失敗：{job.label}"
     intro = job.alert_body or f"這台電腦跑「{job.label}」失敗（連續 {js.get('fail_streak', 1)} 次）。"
-    _send(title, f"{intro}\n排程會自動再試；恢復正常時會再推「✅ 已恢復」。\n\n{js.get('last_error', '')[-500:]}",
-          silent=job.alert_silent)
+    tail = "排程會自動再試；恢復正常時會再推「✅ 已恢復」。"
+    detail = str(js.get("last_error") or "")[-500:]
+    if isinstance(lb, dict):           # 最近這次失敗是被 Windows 擋下
+        what = f"（{lb['what']}）" if lb.get("what") else ""
+        tries = _int(lb.get("tries"))
+        first = str(lb.get("first") or "")[11:16]
+        again = f"{first} 起每 5 分鐘試一次，{tries} 次都被擋" if tries > 1 and first else ""
+        if pure:
+            # 這一串連續失敗全是被擋 → 照實講，不要讓人以為程式壞了
+            detail = (detail.strip().splitlines() or [""])[-1]     # 只附 Windows 那行（前面幾句上面已經講了）
+            more = _more_today(job, js, _now())
+            intro = (f"「{job.label}」沒跑成：被 Windows「智慧型應用程式控制」擋下。沒有數位簽章的程式庫{what}"
+                     f"有時會先被擋、過一陣子才放行，不是程式壞。{again + '。' if again else ''}"
+                     + ("不用處理；如果一整天都這樣，再把這則訊息給 Claude 看。" if more else
+                        "程式不用改，但今天這一份不會再自動補跑了；需要的話把這則訊息給 Claude，請它手動補跑一次。"))
+            if not more:
+                tail = "下一次排程時間會照常跑；恢復正常時會再推「✅ 已恢復」。"
+        else:
+            # 前面有程式自己的錯、最近才被擋 → 照原本的說法，附程式自己的那個錯（不能說「不是程式壞、不用處理」）
+            real = str(js.get("real_error") or "")
+            when = again or str(lb.get("gave_up") or "")[11:16]
+            note = f"最近一次{('（' + when + '）') if when else ''}是被 Windows 智慧型應用程式控制擋下{what}"
+            detail = (f"{real[-400:]}\n（{note}；上面是之前程式自己出的錯）" if real
+                      else f"{detail}\n（{note}；之前幾次不是被 Windows 擋的，內容見 data/local_runner.log）")
+    if correct:
+        intro = "更正：今天稍早那則說是被 Windows 擋下、不用處理，但之後變成程式自己出錯，要處理。\n" + intro
+        if not _more_today(job, js, _now()):
+            tail = "今天這一份不會再自動補跑了；下一次排程時間會照常跑，恢復正常時會再推「✅ 已恢復」。"
+    _send(title, f"{intro}\n{tail}\n\n{detail}", silent=job.alert_silent)
     js["alerted"] = today
-    js["alert_count"] = {today: n + 1}
+    js["alert_count"] = {today: n + (0 if correct else 1)}     # 更正不佔額度（見上面說明）
+    if pure:
+        js["alerted_sac"] = today      # 記下今天推的是「不用處理」那種（之後變成程式自己的錯要能更正）
+    else:
+        js.pop("alerted_sac", None)
 
 
 def alert_job_recovered(job: "Job", js: dict) -> None:
     """之前推過「失敗」的工作重跑成功 → 補一則「已恢復」，才知道不用處理了"""
+    js.pop("alerted_sac", None)
     if not js.pop("alerted", None):
         return
     _send(f"✅ 台股排程恢復：{job.label}",
@@ -609,6 +743,183 @@ def commit_outputs(job: Job) -> str | None:
     return sha
 
 
+# ---------------------------------------------------------------- 被 Windows 擋下（2026-12-04）
+# 這台電腦開著 Windows「智慧型應用程式控制」：沒有數位簽章的程式庫（.pyd）偶爾會被擋，過一陣子又放行。
+# 起因：12-03、12-04 讀 PDF 的 PyMuPDF（_mupdf.pyd）在 08:20、08:25、14:20、18:30 這幾輪被擋，
+# 對帳單同步一開頭 import 就停（還沒開始做事）。原本每個時刻只試 2 次（隔 5 分鐘），兩次都被擋就推「失敗」，
+# 推播只附最後幾行，看到的是誤導人的「No module named 'mupdf'」（PyMuPDF 載入失敗後會改找外面的 mupdf）。
+# 12-03 14:20 被擋、14:25 再試就過了 → 現在：被擋的那一輪不算失敗，下一輪（5 分鐘後）再試，
+# 最多試到「第一次被擋＋SAC_RETRY_MIN 分鐘」，也不超過那個時刻的補跑時限（catchup_min）；
+# 09:00 前的時刻（盤前的工作）最晚只試到 SAC_PREMARKET 開盤前，不拖進盤中。
+# 期限到了還是被擋 → 下一輪開頭由 sac_sweep 結算成「一次失敗」，照原本的規則（連續幾次才推）推播，內容寫明是 Windows 擋的。
+# 一個工作有好幾個時刻（例如融資 21:35、22:05、22:35）→ 各算各的期限，到期的才結算，其他的照樣繼續試。
+# 被擋、還在等的時刻在 done 裡記成 {"sac": 第幾次, "first": 第一次被擋的時間, "line": 錯誤那行}（成功是 "ok"、失敗是次數）。
+# 這個時刻已經照原本規則算過一次失敗（例如程式自己的錯）→ 之後再被擋就照原本規則算失敗
+# （不然真正的錯會被「等重試」蓋掉、推播晚一小時，時好時壞還會一直重跑）。
+# 第一次被擋時，下一輪就已經過了期限（09:00 後才補跑盤前的工作、補跑時限快到了）→ 也照原本規則（下一輪還能再試 1 次），
+# 不然等重試反而比原本少試一次。等重試的時刻結算時記「實際試過幾次」，只試過 1 次（後面的輪次被跳過）也還有原本那第 2 次；
+# 等重試中途改成照原本規則算失敗（程式自己的錯、跑很久才被擋）→ 前面被擋的那幾次也算一次失敗（12-04 晚兩輪審查）。
+# 推播：這一串連續失敗全是被擋 → 寫明是 Windows 擋的、不用處理；前面有程式自己的錯 → 照原本說法，附那個錯
+# （blocked_streak＝最近連續幾次是被擋、real_error＝被擋蓋掉之前的那個錯；沒被擋的日子這兩欄不會出現）。
+# 等重試的時刻到期時（或中途改成照原本規則算失敗時），這個工作在第一次被擋之後已經跑成功過（別的時刻、手動 run、
+# 時刻表改過）→ 前面被擋的那一串不算失敗、不推播；成功之後同一個時刻又被擋 → 當成新的一串，重新起算
+# （重新起算也要看「下一輪就過了期限」那條，不然盤前的工作會拖進盤中）。
+# 推播講「今天還會不會再跑」：每輪開頭結算時看這一輪、跑完工作才推看下一格（排程每 5 分的 :20 秒叫）；
+# 「更正」不受每天 3 則的上限、也不佔額度（12-05 第五、六、七輪審查）。
+# 重新起算時，前面那一串試過的次數記在 {"prior": n}（結算時加回去，一個時刻總共還是最多 max_attempts 次）；
+# 同一輪前面的工作跑太久、輪到等重試的盤前時刻時已經開盤 → 照原本規則已經試滿的不跑、下一輪結算（只試過 1 次的照跑，
+# 這個工作這一輪本來就要跑別的時刻也一起跑）；這一輪跑的時候已經過了下一格（可能中途睡著、醒來會補叫）、手動 run
+# → 推播寧可說還會再試（12-05 第八、九輪審查）。
+# 判斷只認 Windows 明寫的字樣（跟 txf-backtest\sac_retry.py 同一套）。單獨的「DLL load failed」不算：
+# 少了 VC++ 執行環境、防毒擋檔也是這幾個字，再試也沒用。
+SAC_MARKS = ("應用程式控制原則", "Application Control policy", "WinError 4551")
+SAC_RETRY_MIN = 60
+SAC_PREMARKET = "09:00"
+# 只有「開跑沒多久就被擋」（一開頭 import 就被擋、還沒做什麼事；從這個工作開跑算起）才用這套；跑了很久才在中途被擋的
+# 照原本規則（一個時刻最多試 2 次）——不然像推薦快照那種一跑 20 分鐘的，每 5 分鐘重跑會把後面的工作卡住一小時。
+SAC_FAST_SEC = 120
+
+
+def sac_block_line(out: str) -> str:
+    """程式輸出裡有「被 Windows 智慧型應用程式控制擋下」→ 回那一行；沒有 → 空字串"""
+    for line in (out or "").splitlines():
+        if any(m in line for m in SAC_MARKS):
+            return line.strip()[:200]
+    return ""
+
+
+def _sac_what(line: str) -> str:
+    """錯誤那行裡被擋的程式庫名稱（DLL load failed while importing _mupdf: … → _mupdf）"""
+    m = re.search(r"importing (\w+)", line or "")
+    return m.group(1) if m else ""
+
+
+def _sac_waiting(v) -> bool:
+    """done 裡這個時刻是不是「被擋了、等下一輪再試」"""
+    return isinstance(v, dict) and "sac" in v
+
+
+def _sac_tries(v) -> int:
+    """被擋的次數（狀態檔被手改成看不懂的值也不會出錯）"""
+    n = v.get("sac") if isinstance(v, dict) else 0
+    return n if isinstance(n, int) and n > 0 else 0
+
+
+def _sac_prior(v) -> int:
+    """重新起算之前那幾串試過的次數（見 run_job 等重試那段；狀態檔被手改成看不懂的值也不會出錯）"""
+    p = v.get("prior") if isinstance(v, dict) else 0
+    return p if isinstance(p, int) and p > 0 else 0
+
+
+def _sac_used(job: Job, v) -> int:
+    """這個時刻照原本規則算已經試過幾次：這一串被擋的次數＋重新起算之前那幾串（原本規則每次都算一次失敗），
+    最多 max_attempts"""
+    return min(_sac_tries(v) + _sac_prior(v), job.max_attempts)
+
+
+def _sac_late(job: Job, st: dict, slots: list, day: str, now: datetime) -> list:
+    """這次要跑的時刻裡，等重試中的盤前時刻（SAC_PREMARKET 前）現在已經過了 SAC_PREMARKET、而且照原本規則已經試滿
+    max_attempts 次的（同一輪前面的工作跑太久，輪到它時已經開盤；原始版這時已經不會再跑）→ 見 tick 那段。
+    只試過 1 次的不算：原始版這時會照跑第 2 次，拿掉反而比原始版少試（補跑時限短的元大、永豐，下一輪就過了時限；
+    12-05 第九輪審查）。只讀狀態、不改（沒被擋的日子不會有等重試的時刻）"""
+    js = st["jobs"].get(job.key)
+    alld = js.get("done") if isinstance(js, dict) else None
+    done = alld.get(day) if isinstance(alld, dict) else None
+    if not isinstance(done, dict):
+        return []
+    out = []
+    for s in slots:
+        if not _sac_waiting(done.get(s)):
+            continue
+        try:
+            at = datetime.combine(date.fromisoformat(day), _hm(s))
+            if at < datetime.combine(at.date(), _hm(SAC_PREMARKET)) <= now and \
+                    _sac_used(job, done.get(s)) >= job.max_attempts:
+                out.append(s)
+        except Exception:
+            pass
+    return out
+
+
+def _sac_expired(job: Job, day: str, slot: str, v: dict, now: datetime) -> bool:
+    """被擋之後的重試期限過了沒：第一次被擋＋SAC_RETRY_MIN，也不超過補跑時限（多給 1 分鐘，排程叫的秒數會飄）；
+    09:00 前的時刻一到 SAC_PREMARKET 就算到期（不多給）。
+    狀態檔裡有看不懂的值（被手改、格式不對）→ 一律當作已到期：結算掉，不卡著，也不能讓整輪排程出錯"""
+    try:
+        at = datetime.combine(date.fromisoformat(day), _hm(slot))
+        opening = datetime.combine(at.date(), _hm(SAC_PREMARKET))
+        if at < opening <= now:
+            return True                   # 盤前的工作不拖進盤中
+        try:
+            first = datetime.fromisoformat(str(v.get("first")))
+        except ValueError:
+            first = at
+        deadline = min(first + timedelta(minutes=SAC_RETRY_MIN), at + timedelta(minutes=job.catchup_min))
+        return now > deadline + timedelta(minutes=1)
+    except Exception:
+        return True
+
+
+def _keep_real_error(js: dict, prev: str) -> None:
+    """「被擋」要蓋掉 last_error 之前：這一串連續失敗裡有程式自己的錯 → 先把那個錯另外留著，推播要附它
+    （prev 本身就是被擋的訊息就不留：那不是程式自己的錯）"""
+    if (prev and not prev.startswith("被 Windows 智慧型應用程式控制擋下") and "real_error" not in js
+            and _int(js.get("fail_streak")) > _int(js.get("blocked_streak"))):
+        js["real_error"] = prev
+
+
+def _sac_last_chance(job: Job, day: str, slots: list, done: dict, t0: datetime, last_ok=None) -> bool:
+    """這次第一次被擋的時刻裡，有沒有「下一輪（約 5 分鐘後）就過了重試期限」的。
+    有 → 不進等重試、照原本規則（算 1 次失敗；還在補跑時限內的話，下一輪再試 1 次）。
+    不然等重試反而比原本少試一次（例如電腦 09:00 後才開機、補跑盤前的工作）。
+    「第一次被擋」也包括：上次被擋之後已經跑成功過（手動 run）、這次重新起算的時刻（run_job 那段）——
+    不然盤前的工作 08:55 又被擋，09:00 會在盤中多跑一次（12-05 第七輪審查）"""
+    nxt = t0 + timedelta(minutes=6)
+    return any((not _sac_waiting(done.get(s)) or _after(last_ok, done[s].get("first")))
+               and _sac_expired(job, day, s, {"first": _iso(t0)}, nxt) for s in slots)
+
+
+def sac_sweep(jobs: list, st: dict, now: datetime) -> None:
+    """被擋、還在等下一輪的時刻，重試期限過了 → 結算成「一次失敗」，照原本的規則推播。
+    同一個工作同一輪有幾個時刻一起到期 → 合算一次失敗（跟原本一次跑好幾個時刻、失敗算一次一樣）；
+    還沒到期的時刻不動，照樣繼續試。第一次被擋之後這個工作已經跑成功過 → 只收掉、不算失敗"""
+    today = now.date().isoformat()
+    for job in jobs:
+        js = st["jobs"].get(job.key)
+        if not isinstance(js, dict) or not isinstance(js.get("done"), dict):
+            continue
+        expired = [(d, s, v) for d, slots in js["done"].items() if isinstance(slots, dict)
+                   for s, v in slots.items() if _sac_waiting(v) and _sac_expired(job, d, s, v, now)]
+        if not expired:
+            continue
+        # 被擋之後這個工作已經跑成功過（別的時刻跑成了、時刻表改過）→ 資料已經更新，不算失敗、不推播
+        ok_after = {(d, s) for d, s, v in expired if _after(js.get("last_ok"), v.get("first"))}
+        for d, s, v in expired:
+            # 不再等重試。記實際試過幾次（最多 max_attempts）：只試過 1 次（後面的輪次被跳過：電腦睡著、前一個工作跑太久）
+            # → 還在補跑時限內的話，照原本規則再試 1 次，不會比原本少試
+            js["done"][d][s] = job.max_attempts if (d, s) in ok_after else max(1, _sac_used(job, v))
+        if ok_after:
+            log(f"🛡️ {job.label}（{'、'.join(s for _d, s in sorted(ok_after))}）：被擋之後已經跑成功過 → 不算失敗")
+        expired = [(d, s, v) for d, s, v in expired if (d, s) not in ok_after]
+        if not expired:
+            continue
+        firsts = sorted(str(v.get("first")) for _d, _s, v in expired if v.get("first"))
+        first = firsts[0] if firsts else ""
+        tries = max(_sac_tries(v) for _d, _s, v in expired)       # 同一輪可能一次跑好幾個時刻：取最多的那個，不能加總
+        line = next((str(v["line"]) for _d, _s, v in reversed(expired) if v.get("line")), "")
+        _keep_real_error(js, str(js.get("last_error") or ""))
+        js["fail_streak"] = _int(js.get("fail_streak")) + 1
+        js["blocked_streak"] = _int(js.get("blocked_streak")) + 1
+        js["last_blocked"] = {"first": first, "tries": tries, "what": _sac_what(line), "gave_up": _iso(now)}
+        js["last_error"] = f"被 Windows 智慧型應用程式控制擋下：{first[11:16]} 起每 5 分鐘試一次，{tries} 次都被擋\n{line}"
+        log(f"🛡️ {job.label}（{'、'.join(s for _d, s, _v in expired)}）：重試到期限還是被 Windows 擋下 → "
+            f"算一次失敗（連續 {js['fail_streak']} 次）")
+        # 前一天的時刻拖過午夜才結算（例如 22:50 那輪）→ 只記失敗、不推播，免得半夜響；今天再失敗才推（跟原本一樣）
+        same_day = all(d == today for d, _s, _v in expired)
+        if js["fail_streak"] >= job.alert_after and same_day:
+            alert_job_failed(job, js)
+
+
 # ---------------------------------------------------------------- 跑工作
 def _python() -> str:
     exe = Path(sys.executable)
@@ -630,11 +941,16 @@ def run_cmd(cmd: list, timeout: int) -> tuple:
         return 125, f"啟動失敗：{e}"
 
 
-def run_job(job: Job, st: dict, slots: list | None = None, use_git: bool = True) -> bool:
-    js = st["jobs"].setdefault(job.key, {})
+def run_job(job: Job, st: dict, slots: list | None = None, use_git: bool = True, day: str | None = None) -> bool:
+    """day＝這些時刻是哪一天的（tick 傳它算到期時的日期；跑到過午夜才結束，也記回那一天）"""
+    js = st["jobs"].get(job.key)
+    if not isinstance(js, dict):                 # 狀態檔被手改壞 → 這個工作重新記，不能讓整輪當掉
+        js = st["jobs"][job.key] = {}
     t0 = _now()
+    day = day or t0.date().isoformat()
     js["last_start"] = _iso(t0)
-    ok, tail = True, ""
+    prev_error = str(js.get("last_error") or "")
+    ok, tail, blocked, blocked_fast = True, "", "", False
     for i, cmd in enumerate(job.cmds):
         rc, out = run_cmd(cmd, job.timeout)
         tail = "\n".join(out.splitlines()[-12:])
@@ -646,6 +962,10 @@ def run_job(job: Job, st: dict, slots: list | None = None, use_git: bool = True)
                 continue
             ok = False
             js["last_error"] = f"{cmd[0]} rc={rc}\n{tail}"
+            # 逾時（rc=124）是程式卡住，不是被擋（就算輸出裡有一行被擋的警告）
+            blocked = sac_block_line(out) if job.sac_retry and rc != 124 else ""
+            # 從這個工作開跑算起：前面的指令已經跑很久才被擋的不算（重跑會把前面那段整個再跑一次）
+            blocked_fast = bool(blocked) and (_now() - t0).total_seconds() <= SAC_FAST_SEC
             break
     sha = None
     if ok and use_git:
@@ -657,19 +977,68 @@ def run_job(job: Job, st: dict, slots: list | None = None, use_git: bool = True)
                 st["sync"].update(ok=False, error=why)
     dur = (_now() - t0).total_seconds()
     js.update(last_end=_iso(), last_rc=0 if ok else 1, last_sec=round(dur, 1))
-    done = js.setdefault("done", {}).setdefault(date.today().isoformat(), {})
+    done = _done_of(st, job.key, day)
+    # 這次要跑的時刻裡，有沒有已經照原本規則算過一次失敗的（程式自己的錯，或已經照原本規則算過的被擋）
+    tried = any(isinstance(done.get(s), int) and done.get(s) > 0 for s in slots or [])
     if ok:
         js.update(last_ok=_iso(), fail_streak=0, last_error="")
+        for k in ("last_blocked", "blocked_streak", "real_error"):
+            js.pop(k, None)
         if sha:
             js["last_commit"] = sha
         for s in slots or []:
             done[s] = "ok"
         alert_job_recovered(job, js)
+    elif blocked_fast and slots and not tried and not _sac_last_chance(job, day, slots, done, t0, js.get("last_ok")):
+        # 一開跑就被 Windows 擋下：這輪不算失敗、不推播，下一輪（5 分鐘後）再試；期限到了由 sac_sweep 結算
+        _keep_real_error(js, prev_error)
+        n = 0
+        for s in slots:
+            prev = done.get(s) if _sac_waiting(done.get(s)) else {}
+            prior = _sac_prior(prev)
+            if prev and _after(js.get("last_ok"), prev.get("first")):
+                # 上次被擋之後已經跑成功過（手動 run）→ 這是新的一串，重新起算（不然之後的錯會被當成成功之前的、少推）；
+                # 前面那一串試過的次數記在 prior：原本規則每次都算一次失敗，這個時刻總共還是最多試 max_attempts 次
+                # （不然結算時只算新那一串，電腦睡過 09:00 的話盤前的工作會在盤中多跑一次；12-05 第八輪審查）
+                prior = _sac_used(job, prev)
+                prev = {}
+            done[s] = {"sac": _sac_tries(prev) + 1, "first": prev.get("first") or _iso(t0), "line": blocked}
+            if prior:
+                done[s]["prior"] = prior
+            n = max(n, done[s]["sac"])
+        js["last_error"] = f"被 Windows 智慧型應用程式控制擋下（這個時刻第 {n} 次），5 分鐘後自動再試\n{blocked}"
+        log(f"🛡️ {job.label}：被 Windows 智慧型應用程式控制擋下（{_sac_what(blocked) or '程式庫'}），"
+            f"5 分鐘後再試（{dur:.0f} 秒）")
+        return False
     else:
-        js["fail_streak"] = js.get("fail_streak", 0) + 1
+        waits = [done.get(s) for s in slots or [] if _sac_waiting(done.get(s))]
+        # 被擋之後這個工作已經跑成功過（手動 run、別的時刻）→ 那一串被擋已經過去了，不再算失敗（跟 sac_sweep 的 ok_after 一樣）
+        waits = [v for v in waits if not _after(js.get("last_ok"), v.get("first"))]
+        if waits:
+            # 這次要跑的時刻裡有「被擋、等下一輪」的，這次卻要照原本規則算失敗（程式自己的錯、跑很久才被擋…）
+            # → 前面被擋的那幾次也結算成一次失敗；時刻記實際試過的次數。跟原本一樣：一個時刻最多試 max_attempts 次、
+            # 每次失敗都算（不然會多試一次，盤前的工作會拖進盤中）
+            _keep_real_error(js, prev_error)
+            js["fail_streak"] = _int(js.get("fail_streak")) + 1
+            js["blocked_streak"] = _int(js.get("blocked_streak")) + 1
+        if blocked:
+            # 被擋，但照原本規則算一次失敗：每 N 分鐘型、手動 run、跑很久才被擋、這個時刻已經算過一次失敗、
+            # 下一輪就過了期限。記下是 Windows 擋的；這一串前面有程式自己的錯的話，推播照實講（見 alert_job_failed）
+            _keep_real_error(js, prev_error)
+            firsts = sorted(str(v.get("first")) for v in waits if v.get("first"))
+            js["last_blocked"] = {"first": firsts[0] if firsts else _iso(t0),
+                                  "tries": max([_sac_tries(v) for v in waits], default=0) + 1,
+                                  "what": _sac_what(blocked), "gave_up": _iso()}
+            js["last_error"] = f"被 Windows 智慧型應用程式控制擋下\n{blocked}"
+            js["blocked_streak"] = _int(js.get("blocked_streak")) + 1
+        else:
+            for k in ("last_blocked", "blocked_streak", "real_error"):
+                js.pop(k, None)
+        js["fail_streak"] = _int(js.get("fail_streak")) + 1
         for s in slots or []:
             n = done.get(s, 0)
-            done[s] = (n if isinstance(n, int) else 0) + 1
+            done[s] = (min(_sac_used(job, n) + 1, job.max_attempts) if _sac_waiting(n)
+                       else (n if isinstance(n, int) else 0) + 1)
         if js["fail_streak"] >= job.alert_after:
             alert_job_failed(job, js)
     log(f"{'✅' if ok else '❌'} {job.label}（{dur:.0f} 秒）")
@@ -684,9 +1053,12 @@ def due_slots(job: Job, st: dict, now: datetime, trading: bool) -> list | None:
         return None
     if job.month_day and now.day != job.month_day:
         return None
-    js = st["jobs"].get(job.key, {})
+    js = st["jobs"].get(job.key)
     today = now.date().isoformat()
-    done = js.get("done", {}).get(today, {})
+    alld = js.get("done") if isinstance(js, dict) else None
+    done = alld.get(today) if isinstance(alld, dict) else None
+    if not isinstance(done, dict):                # 沒有紀錄，或狀態檔被手改成看不懂的樣子
+        done = {}
     if job.every_min:
         a, b = _hm(job.window[0]), _hm(job.window[1])
         if not (a <= now.time() <= b):
@@ -702,6 +1074,8 @@ def due_slots(job: Job, st: dict, now: datetime, trading: bool) -> list | None:
         v = done.get(t)
         if v == "ok" or (isinstance(v, int) and v >= job.max_attempts):
             continue
+        if _sac_waiting(v) and _sac_expired(job, today, t, v, now):
+            continue                      # 被擋的重試期限過了（sac_sweep 會結算）
         out.append(t)
     return out or None
 
@@ -730,11 +1104,19 @@ def tick() -> None:
         if not got:
             return                    # 上一輪還在跑
         jobs, st, now = load_jobs(), load_state(), _now()
+        _TICK.update(t0=now, sweeping=True)   # 推播講「今天還會不會再跑」要用（見 _more_today）
+        try:
+            sac_sweep(jobs, st, now)          # 先結算「被擋、重試期限已過」的時刻
+        except Exception as e:                # 出任何狀況都不能擋工作
+            log(f"⚠️ 被擋重試的結算出錯：{type(e).__name__}: {e}")
+        finally:
+            _TICK["sweeping"] = False
         trading = is_trading_day(now.date())
         due = [(j, s) for j in jobs if (s := due_slots(j, st, now, trading))]
         last_sync = st["sync"].get("last", "")
+        # 上次同步超過 SYNC_EVERY_MIN 分鐘（時間看不懂、格式不對也當作該同步了，不能讓整輪當掉）
         need_sync = bool(due) or not last_sync or \
-            (now - datetime.fromisoformat(last_sync)) >= timedelta(minutes=SYNC_EVERY_MIN)
+            not _after(last_sync, (now - timedelta(minutes=SYNC_EVERY_MIN)).isoformat())
         try:
             if need_sync:
                 try:
@@ -742,20 +1124,29 @@ def tick() -> None:
                 except Exception as e:           # 同步出任何狀況都不能擋工作
                     log(f"⚠️ 同步出錯：{type(e).__name__}: {e}")
             for j, slots in due:
+                # 等重試的盤前時刻：同一輪前面的工作跑太久，輪到它時已經開盤、照原本規則也已經試滿 → 不跑（下一輪開頭結算），
+                # 盤前的工作不拖進盤中（12-05 第八輪審查）。這個工作這一輪本來就要跑別的時刻 → 一起跑（不會多跑一次；
+                # 拆開的話那一串要等下一輪才結算，程式自己的錯推播會晚、接著關機就整天沒推；第九輪審查）。
+                # 只看等重試中的時刻：沒被擋的日子跟原始版一模一樣
+                late = [] if j.every_min else _sac_late(j, st, slots, now.date().isoformat(), _now())
+                if late and len(late) == len(slots):
+                    log(f"🛡️ {j.label}（{'、'.join(late)}）：輪到它時已經過了 {SAC_PREMARKET}，被擋等重試的盤前時刻不在盤中跑"
+                        f"（下一輪結算）")
+                    continue
                 log(f"▶️ {j.label}（{'、'.join(slots)}）")
                 try:
                     # 每 N 分鐘型：先記「這個區間跑過了」，失敗也不在同一區間重試
                     if j.every_min:
-                        st["jobs"].setdefault(j.key, {}).setdefault("done", {}) \
-                            .setdefault(now.date().isoformat(), {})[slots[0]] = "ok"
-                        run_job(j, st, [])
+                        _done_of(st, j.key, now.date().isoformat())[slots[0]] = "ok"
+                        run_job(j, st, [], day=now.date().isoformat())
                     else:
-                        run_job(j, st, slots)
+                        run_job(j, st, slots, day=now.date().isoformat())
                 except Exception as e:
                     log(f"❌ {j.label} 出錯：{type(e).__name__}: {e}")
                 save_state(st)
             check_expectations(jobs, st, _now(), trading)
         finally:
+            _TICK.update(t0=None, sweeping=False)
             st["tick"] = _iso()
             save_state(st)
 
@@ -791,7 +1182,8 @@ def status() -> None:
               f"｜{s.get('error') or s.get('note') or '本機與 GitHub 一致'}")
     print("-" * 100)
     for j in jobs:
-        js = st["jobs"].get(j.key, {})
+        js = st["jobs"].get(j.key)
+        js = js if isinstance(js, dict) else {}
         res = "—" if "last_rc" not in js else ("成功" if js["last_rc"] == 0 else "失敗")
         print(f"{j.label:<22}｜上次成功 {js.get('last_ok', '—'):<19}｜上次結果 {res}"
               f"｜下次 {_next_due(j, now)}")
