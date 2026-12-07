@@ -41,7 +41,11 @@ from datetime import datetime
 from email.header import decode_header
 from pathlib import Path
 
-import fitz  # PyMuPDF
+# 讀 PDF 用上一層的 pdf_lite.py（純 Python）。不再用 PyMuPDF：它沒簽章的 _mupdf.pyd 一直被 Windows
+# 「智慧型應用程式控制」擋，同步早上、下午一直失敗（2026-12-04 改；原因見 pdf_lite.py 開頭）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pdf_lite as fitz  # noqa: E402
+del sys.path[0]
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -134,6 +138,11 @@ def pushover(settings, msg):
         log(f"  Pushover 推播失敗：{type(e).__name__}")
 
 
+def _why(e):
+    """讀不懂的原因：pdf_lite 自己丟的錯才附說明（它的訊息不含對帳單內容），其他只寫錯誤種類。"""
+    return f"{e}" if isinstance(e, fitz.PdfLiteError) else type(e).__name__
+
+
 def open_pdf(data, password):
     """打得開回 doc，打不開回 None（密碼原樣、全大寫各試一次）。"""
     doc = fitz.open(stream=data, filetype="pdf")
@@ -202,12 +211,18 @@ def fetch_new(settings, test_mode):
                 continue
             ok_all = True
             for data_pdf in pdfs:
-                doc = open_pdf(data_pdf, pdf_pw)
+                try:
+                    doc = open_pdf(data_pdf, pdf_pw)
+                    ym = ps.parse_statement(doc)["ym"] if doc is not None else None
+                except Exception as e:       # 看不懂的 PDF（pdf_lite 會丟錯）：記成問題、這封下次再試，不讓整支當掉
+                    errors.append(f"{sent} 寄的 PDF 讀不懂（{_why(e)}）")
+                    ok_all = False
+                    continue
                 if doc is None:
                     errors.append(f"{sent} 寄的 PDF 打不開（密碼不對？請看 設定.txt 的「PDF密碼」）")
                     ok_all = False
                     continue
-                ym = ps.parse_statement(doc)["ym"] or (f"{sent:%Y%m}_寄件日" if sent else "未知")
+                ym = ym or (f"{sent:%Y%m}_寄件日" if sent else "未知")
                 PDF_DIR.mkdir(exist_ok=True)
                 target = PDF_DIR / f"證券月對帳單_{ym}.pdf"
                 n = 2
@@ -244,12 +259,19 @@ def rebuild(settings, write=True, fetch_errors=()):
     pdf_pw = settings["PDF密碼"]
     by_ym, problems = {}, []
     for path in sorted(PDF_DIR.glob("證券月對帳單_*.pdf"), key=_file_order):
-        doc = open_pdf(path.read_bytes(), pdf_pw)
+        try:
+            doc = open_pdf(path.read_bytes(), pdf_pw)
+            st = ps.parse_statement(doc) if doc is not None else None
+        except Exception as e:               # 看不懂的 PDF（pdf_lite 會丟錯）：記成問題，不讓整支當掉、結果檔也照樣更新
+            problems.append(f"{path.name} 讀不懂（{_why(e)}）")
+            ym = _file_order(path)[0]
+            if re.fullmatch("[0-9]{4}(0[1-9]|1[0-2])", ym):     # 列成「那個月有一份用不了」，戰情室才不會默默退回用舊的
+                by_ym[ym] = {"ym": ym, "as_of": ps.month_end(ym), "holdings": [], "checks": {}, "file": path.name, "ok": False}
+            continue
         if doc is None:
             problems.append(f"{path.name} 打不開（密碼不對？）")
             continue
-        st = ps.parse_statement(doc)
-        bad = [k for k, v in st["checks"].items() if not v]
+        bad =[k for k, v in st["checks"].items() if not v]
         if bad:
             problems.append(f"{path.name} 核對沒過：{'、'.join(bad)}")
         if st["ym"]:

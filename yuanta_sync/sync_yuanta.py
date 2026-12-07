@@ -45,7 +45,11 @@ from datetime import date, datetime
 from email.header import decode_header
 from pathlib import Path
 
-import fitz  # PyMuPDF
+# 讀 PDF 用上一層的 pdf_lite.py（純 Python）。不再用 PyMuPDF：它沒簽章的 _mupdf.pyd 一直被 Windows
+# 「智慧型應用程式控制」擋，同步早上、下午一直失敗（2026-12-04 改；原因見 pdf_lite.py 開頭）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pdf_lite as fitz  # noqa: E402
+del sys.path[0]
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))

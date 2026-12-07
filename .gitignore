@@ -124,5 +124,7 @@ data/local_runner.lock
 data/twse_holidays.json
 # 排程試跑（job_selftest.py）上次的結果：只跟這台電腦有關（沙盒本身在 data_export/_selftest，上面已整個忽略）
 data/selftest_last.json
+# pdf_lite 自我檢查的「真對帳單基準」（只有雜湊和座標加總，但是從個人對帳單算出來的）：只跟這台電腦有關
+data/pdf_lite_baseline.json
 # Claude 預覽設定（本機用）
 .claude/

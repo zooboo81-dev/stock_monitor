@@ -41,7 +41,11 @@ from email.header import decode_header
 from html.parser import HTMLParser
 from pathlib import Path
 
-import fitz  # PyMuPDF
+# 讀 PDF 用上一層的 pdf_lite.py（純 Python）。不再用 PyMuPDF：它沒簽章的 _mupdf.pyd 一直被 Windows
+# 「智慧型應用程式控制」擋，同步早上、下午一直失敗（2026-12-04 改；原因見 pdf_lite.py 開頭）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pdf_lite as fitz  # noqa: E402
+del sys.path[0]
 
 HERE = Path(__file__).resolve().parent
 SETTINGS_FILE = HERE / "設定.txt"
@@ -214,11 +218,14 @@ def notice_rows(html):
 
 
 # ───────────────────────── PDF ─────────────────────────
+PW_ERROR = "PDF 密碼錯誤或未填"
+
+
 def open_pdf(data, password):
     doc = fitz.open(stream=data, filetype="pdf")
     if doc.needs_pass:
         if not password or not doc.authenticate(password):
-            raise ValueError("PDF 密碼錯誤或未填")
+            raise ValueError(PW_ERROR)
     return doc
 
 
@@ -229,15 +236,22 @@ def pdf_files():
 
 
 def check_password(password):
-    """每份 PDF 試開一次 → (開得了幾份, [開不了的檔名])。不印密碼。"""
-    ok, bad = 0, []
+    """每份 PDF 試開一次 → (開得了幾份, [密碼開不了的檔名], [看不懂的檔名＋原因])。不印密碼。
+    「看不懂」＝不是密碼的問題（例如券商換了 PDF 的加密方式，pdf_lite 會丟錯）：分開回報，才不會叫人去改沒錯的密碼。"""
+    ok, bad, unread = 0, [], []
     for _, p in pdf_files():
         try:
-            open_pdf(p.read_bytes(), password).close()
+            doc = open_pdf(p.read_bytes(), password)
+            len(doc)
+            doc.close()
             ok += 1
-        except Exception:
-            bad.append(p.name)
-    return ok, bad
+        except Exception as e:
+            if isinstance(e, ValueError) and str(e) == PW_ERROR:
+                bad.append(p.name)
+            else:
+                why = f"{e}" if isinstance(e, fitz.PdfLiteError) else type(e).__name__
+                unread.append(f"{p.name}（{why}）")
+    return ok, bad, unread
 
 
 # ───────────────────────── Gmail ─────────────────────────
@@ -484,10 +498,14 @@ def main():
         log(f"❌ 設定.txt 的「PDF密碼」是空的：{len(files)} 份 PDF 打不開、沒辦法入帳。"
             "請在 cathay_sync\\設定.txt 的「PDF密碼=」後面填身分證字號。")
         return 1
-    ok, bad = check_password(s["PDF密碼"])
+    ok, bad, unread = check_password(s["PDF密碼"])
+    if unread:
+        log(f"❌ 有 {len(unread)} 份 PDF 讀不懂（共 {len(files)} 份），例如 {unread[0]}。"
+            "這不是密碼的問題（可能是券商換了 PDF 的做法）：請把這則給 Claude 看。")
     if bad:
         log(f"❌ PDF 密碼打不開 {len(bad)} 份（共 {len(files)} 份），例如 {bad[0]}。"
             "請確認設定.txt 的「PDF密碼」是整串身分證字號、英文字母大寫。")
+    if unread or bad:
         return 1
 
     import parse_cathay as pc
