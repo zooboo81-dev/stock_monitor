@@ -12,7 +12,7 @@ code,name,market,shares,cost,category,stop_loss,entry_date,hold_type
 2308,台達電,TSE,1000,1743.48,電源散熱,1308,2026-09-10,core
 3264,欣銓,OTC,1000,230.33,半導體,173,2026-09-03,core
 3211,順達,OTC,1000,344.49,電源散熱,258,2026-10-20,core
-00981A,主動統一台股增長,TSE,10000,26.13,主動ETF,20,,core
+00981A,主動統一台股增長,TSE,30000,24.07,主動ETF,18,,core
 2884,玉山金,TSE,0,0,金融,,,income
 2886,兆豐金,TSE,0,0,金融,,,income
 5880,合庫金,TSE,0,0,金融,,,income
