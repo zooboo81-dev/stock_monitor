@@ -12,11 +12,15 @@
       或雙擊 telegram_intake.vbs        （背景無黑窗）
 
 安全：只處理設定裡 chat_id 本人傳的訊息；金鑰只在本機檔案。
+      提案裡存的是「提案當下的整份持倉＋這次的變動」。回 OK 時如果 portfolio.csv 跟提案當下不一樣
+      （中間手動改過、或永豐對帳單自動更新過）→ 提案作廢、不寫任何檔，請重傳截圖（2026-12-09）。
+自我測試：python telegram_intake.py --selftest   （假資料、暫存資料夾，不連網、不碰真的檔）
 """
 from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import json
 import os
 import subprocess
@@ -159,6 +163,14 @@ def load_portfolio() -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def portfolio_sha() -> str:
+    """portfolio.csv 現在的指紋（提案時記一次，回 OK 時再比一次）。"""
+    try:
+        return hashlib.sha256(PORTFOLIO.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
 def load_cash() -> int:
     return int(_load_json(CASH_FILE, {"cash_twd": 0}).get("cash_twd", 0))
 
@@ -176,6 +188,7 @@ def build_plan(txns: list[dict], applied: set):
     if not fresh:
         return None, ("📸 收到截圖，共 {} 筆，全部都已記錄過（委託書號重複），無新交易。".format(len(txns)))
 
+    pf_sha = portfolio_sha()
     rows = load_portfolio()
     by_code = {r["code"]: r for r in rows}
     cash = load_cash()
@@ -234,6 +247,7 @@ def build_plan(txns: list[dict], applied: set):
 
     plan = {
         "proposed_at": datetime.now().isoformat(timespec="seconds"),
+        "pf_sha": pf_sha,
         "rows": rows,
         "new_cash": new_cash,
         "order_ids": [t["order_id"] for t in fresh],
@@ -304,6 +318,12 @@ def handle_message(cfg, msg):
         if not plan:
             tg_send(cfg, "沒有待確認的提案。先傳一張成交回報截圖。")
             return
+        if not plan.get("pf_sha") or plan["pf_sha"] != portfolio_sha():
+            # 提案裡是「當時的整份持倉」；照寫會把這段期間的修改整份蓋回去
+            _save_json(PENDING_FILE, None)
+            tg_send(cfg, "⚠️ 這份提案作廢、沒有變更：持倉在你回覆之前被改過"
+                         "（手動修改，或永豐對帳單自動更新）。請把同一張截圖再傳一次，我用最新的持倉重算。")
+            return
         result = apply_plan(cfg, plan)
         _save_json(PENDING_FILE, None)
         tg_send(cfg, result)
@@ -364,5 +384,89 @@ def main():
             time.sleep(3)
 
 
+def selftest() -> int:
+    """假資料（名稱虛構）＋暫存資料夾：回 OK 時持倉有沒有變的檢查。不連網、不碰真的檔、不跑 git。"""
+    import shutil
+    import tempfile
+    g = globals()
+    names = ("PORTFOLIO", "CASH_FILE", "PENDING_FILE", "APPLIED_FILE", "tg_send", "apply_plan")
+    keep = {k: g[k] for k in names}
+    real = [PORTFOLIO, CASH_FILE, PENDING_FILE, APPLIED_FILE]
+    before = [hashlib.sha256(x.read_bytes()).hexdigest() if x.exists() else None for x in real]
+    fails, n, sent, applied = [], [0], [], []
+
+    def eq(label, got, want):
+        n[0] += 1
+        if got != want:
+            fails.append(f"{label}：得到 {got!r}，應該 {want!r}")
+
+    d = Path(tempfile.mkdtemp(prefix="intake_selftest_"))
+    try:
+        g.update(PORTFOLIO=d / "portfolio.csv", CASH_FILE=d / "cash.json", PENDING_FILE=d / "pending.json",
+                 APPLIED_FILE=d / "applied.json", tg_send=lambda cfg, text: sent.append(text),
+                 apply_plan=lambda cfg, plan: applied.append(plan) or "✅ 已更新持倉")
+        cfg = {"chat_id": "1"}
+        head = ",".join(FIELDS)
+        old = head + "\r\n9801,甲電子,TSE,1000,100,甲類,75,,core\r\n9901,己ETF,TSE,5000,40,乙類,23,,core\r\n"
+        txns = [{"order_id": "T001", "code": "9801", "name": "甲電子", "action": "買進", "price": 110,
+                 "shares": 1000, "date": "2026-01-05"}]
+
+        def propose():
+            g["PORTFOLIO"].write_bytes(old.encode("utf-8"))
+            _save_json(g["CASH_FILE"], {"cash_twd": 500000})
+            plan, _ = build_plan(txns, set())
+            _save_json(g["PENDING_FILE"], plan)
+            sent.clear(); applied.clear()
+            return plan
+
+        def say(text):
+            handle_message(cfg, {"chat": {"id": 1}, "text": text})
+
+        plan = propose()
+        eq("提案有記持倉指紋", plan["pf_sha"], hashlib.sha256(old.encode("utf-8")).hexdigest())
+        eq("提案內容：加碼後 2000 股", [r["shares"] for r in plan["rows"]], ["2000", "5000"])
+        say("OK")
+        eq("持倉沒變：照常套用", (len(applied), _load_json(g["PENDING_FILE"], "x")), (1, None))
+
+        propose()
+        changed = old.replace("9901,己ETF,TSE,5000,40,乙類,23", "9901,己ETF,TSE,8000,37,乙類,28").encode("utf-8")
+        g["PORTFOLIO"].write_bytes(changed)
+        say("ok")
+        eq("持倉被改過：不套用、提案清掉", (applied, _load_json(g["PENDING_FILE"], "x")), ([], None))
+        eq("持倉被改過：檔案沒被蓋回去", g["PORTFOLIO"].read_bytes(), changed)
+        eq("持倉被改過：有告訴老闆要重傳", (len(sent), "再傳一次" in sent[0]), (1, True))
+        say("OK")
+        eq("作廢之後再回 OK：沒有提案", (applied, "沒有待確認的提案" in sent[-1]), ([], True))
+
+        plan = propose()
+        plan.pop("pf_sha")
+        _save_json(g["PENDING_FILE"], plan)                 # 舊版留下來、沒有指紋的提案
+        say("OK")
+        eq("沒有指紋的舊提案：不套用", (applied, _load_json(g["PENDING_FILE"], "x")), ([], None))
+
+        propose()
+        g["PORTFOLIO"].unlink()
+        say("OK")
+        eq("持倉檔不見了：不套用", applied, [])
+
+        propose()
+        say("取消")
+        eq("取消：不套用、提案清掉", (applied, _load_json(g["PENDING_FILE"], "x"), sent[-1]), ([], None, "已取消，未變更。"))
+    finally:
+        g.update(keep)
+        shutil.rmtree(d, ignore_errors=True)
+    after = [hashlib.sha256(x.read_bytes()).hexdigest() if x.exists() else None for x in real]
+    eq("真的檔完全沒被碰", after, before)
+    if fails:
+        print("❌ 自我測試失敗：")
+        for f in fails:
+            print("  - " + f)
+        return 1
+    print(f"✅ 自我測試全部通過（{n[0]} 項）")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     main()
