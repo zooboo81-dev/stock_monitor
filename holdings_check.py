@@ -15,6 +15,9 @@ r"""
       改好之後再出現新的不一致才會再推。不一致不算「工作失敗」；讀不懂檔案才算失敗（由本機準時跑推「失敗」）。
 沒有對帳單檔（例如排程試跑的沙盒）→ 直接正常結束。
 
+2026-12-08 起：比對之前先跑 holdings_autoapply.py——永豐有新的月對帳單就自動把 portfolio.csv 改好並 commit
+（規則與保險寫在那支的檔頭；它不動的，照舊由這裡推不一致提醒）。
+
 用法：
   py -3 -X utf8 holdings_check.py              檢查，有新的不一致就推播
   py -3 -X utf8 holdings_check.py --dry        只印結果，不推播、不寫狀態
@@ -82,15 +85,21 @@ def sinopac_latest(holdings: pd.DataFrame, check: dict) -> tuple[pd.DataFrame, s
     if not sts:
         return empty, ""
     ym = max(str(s["ym"]) for s in sts)
+    return sinopac_at(holdings, ym), ym
+
+
+def sinopac_at(holdings: pd.DataFrame, ym: str) -> pd.DataFrame:
+    """永豐某一個月份（'YYYYMM'）那份月對帳單的現股庫存 → code,name,shares,cost（那個月賣光＝0 筆）。"""
+    empty = pd.DataFrame(columns=["code", "name", "shares", "cost"])
     if holdings is None or holdings.empty:
-        return empty, ym
+        return empty
     h = holdings[(holdings["ym"].astype(str) == ym) & (holdings["kind"].astype(str) == "現股")]
     out = pd.DataFrame({"code": h["code"].astype(str).str.strip(), "name": h["name"].astype(str),
                         "shares": pd.to_numeric(h["shares"], errors="coerce").fillna(0).astype(int),
                         "cost": pd.to_numeric(h["cost"], errors="coerce").fillna(0).round().astype(int)})
     out = out.groupby("code", as_index=False).agg(name=("name", "first"), shares=("shares", "sum"),
                                                   cost=("cost", "sum"))
-    return out[out["shares"] > 0].reset_index(drop=True), ym
+    return out[out["shares"] > 0].reset_index(drop=True)
 
 
 def reconcile(pf: pd.DataFrame, end: pd.DataFrame, sino: pd.DataFrame) -> list[dict]:
@@ -166,6 +175,17 @@ def run(dry: bool = False) -> int:
     if not STATEMENT.exists():
         print("沒有台新對帳單檔（沙盒或還沒同步過）→ 跳過")
         return 0
+    # 永豐有新的月對帳單 → 先自動把系統持倉改好（規則在 holdings_autoapply.py），再照常比對。
+    # 自動更新自己出錯不擋後面的比對與提醒，但這次工作算失敗（由本機準時跑推「沒跑成」）。
+    auto_rc = 0
+    try:
+        import holdings_autoapply
+        holdings_autoapply.run(dry=dry)
+    except Exception:
+        import traceback
+        print("⚠️ 自動更新持倉出錯（後面的比對照常做）：")
+        traceback.print_exc(file=sys.stdout)
+        auto_rc = 1
     import holdings
     pf = holdings.load_positions()
     tx = pd.read_csv(STATEMENT, dtype={"name": str})
@@ -182,7 +202,7 @@ def run(dry: bool = False) -> int:
         print(f"  ⚠️ {b['name']}（{b['broker']}）系統 {b['pf_shares']:,} 股／{b['pf_cost']:,} 元 vs "
               f"對帳單 {b['led_shares']:,} 股／{b['led_cost']:,} 元")
     if dry:
-        return 0
+        return auto_rc
     st = _read_state()
     sig = signature(bad)
     now = datetime.now().isoformat(timespec="seconds")
@@ -190,18 +210,18 @@ def run(dry: bool = False) -> int:
         if st.get("sig"):
             print("先前的不一致已經改好")
         STATE.write_text(json.dumps({"sig": "", "checked_at": now}, ensure_ascii=False, indent=1), encoding="utf-8")
-        return 0
+        return auto_rc
     if sig == st.get("sig"):
         print("同一組不一致已經推過，不重複推")
         st["checked_at"] = now
         STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-        return 0
+        return auto_rc
     import telegram_notify
     telegram_notify.send(TITLE, message(bad, tx, ym))
     STATE.write_text(json.dumps({"sig": sig, "pushed_at": now, "checked_at": now}, ensure_ascii=False, indent=1),
                      encoding="utf-8")
     print("已推播")
-    return 0
+    return auto_rc
 
 
 # ---------------------------------------------------------------- 自我測試（假資料，名稱都是虛構的）

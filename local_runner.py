@@ -206,7 +206,9 @@ DEFAULT_JOBS = [
                    "戰情室「更新本月數字」的基金帶入先用上次的淨值（有標日期）。把這則訊息給 Claude 看就能查。"),
     # 持倉對帳提醒（2026-12-02，起因：一筆買進有進對帳單、portfolio.csv 漏改，停損警示跟著少算）：
     # 台新憑單（21:30 同步）＋永豐月對帳單（08:20／21:10）vs portfolio.csv，有新的不一致才推（同一組只推一次）。
-    # 只讀檔、不連網；狀態在 data/trades（不進版控）→ commit 清單是空的；沙盒沒有對帳單檔會直接正常結束。
+    # 不連網；狀態在 data/trades（不進版控）→ commit 清單是空的；沙盒沒有對帳單檔會直接正常結束。
+    # 2026-12-08 起開頭會先跑 holdings_autoapply.py：永豐有新的月對帳單就改 portfolio.csv 並自己 commit（用這支的身分，
+    # 下一輪同步代推）。portfolio.csv 刻意不放進 commit 清單：放了會變成「跟 GitHub 撞到就用 GitHub 的蓋掉」的狀態檔。
     Job("holdings_check", "持倉對帳提醒", [["holdings_check.py"]], [],
         "chore: holdings check", times=["08:40", "21:50"], catchup_min=120,
         trading_day_only=False, alert_after=2, alert_silent=True,
