@@ -9,6 +9,11 @@
     它寫的狀態檔顯示「執行中」就先等，最多等 30 分鐘再判斷。
   · 警告裡寫出最可能的原因（沒跑／被 Windows 擋到放棄／其他錯誤）。
 
+2026-12-09 改（老闆「好，減成一則」）：記分板被 Windows 擋到放棄的日子，期交所備援（txf-backtest/backup_scoreboard.py，
+  14:25 起每 10 分鐘）會接手、自己推結論（做不出來它也會自己推失敗通知）。所以「被擋到放棄」時先等備援接手，最多等 12 分鐘：
+  備援紀錄（backup_log.txt）出現今天「做備援」那一行，或記分板紀錄已經有今天收盤後那一行 → 不推這一則；
+  等不到（備援排程沒跑）→ 照舊推，並寫明備援也沒接手。其他原因（沒跑、出錯、逾時）照舊馬上推。
+
 手動：py -3 -X utf8 txf_freshness_check.py          照常判斷（沒更新會推播）
       py -3 -X utf8 txf_freshness_check.py --dry    只印判斷結果，不推播、不等待
       py -3 -X utf8 txf_freshness_check.py --selftest
@@ -35,6 +40,9 @@ RETRY_STATUS = TXF_DIR / "sac_retry_status.json"      # 記分板每次執行的
 AFTER_CLOSE = "13:45"                                  # 這個時間以後跑的才算收盤後的正式訊號
 WAIT_MAX_MIN = 30                                      # 記分板還在重試時最多等幾分鐘
 RUNNING_STALE_MIN = 35                                 # 「執行中」超過這麼久沒結束＝那次死掉了，不等
+BACKUP_LOG = TXF_DIR / "backup_log.txt"               # 期交所備援的工作紀錄（backup_scoreboard.py 寫）
+BACKUP_WAIT_MIN = 12                                   # 被擋到放棄後，最多等備援幾分鐘（它每 10 分鐘跑一輪）
+BACKUP_TOOK = ("→ 做備援", "備援完成")                  # 備援紀錄今天的行有「→ 做備援」，或「備援完成：今天」＝今天它接手了（補過去某一天的不算）
 LINE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+資料(\d{4}-\d{2}-\d{2})")
 
 
@@ -83,6 +91,18 @@ def reason(status: dict, day: str) -> str:
     }.get(last.get("state"), "原因不明")
 
 
+def gave_up_today(status: dict, day: str) -> bool:
+    """今天下午那次（13:30 以後開始的最後一次）是不是被 Windows 擋到放棄。"""
+    runs = [r for r in today_runs(status, day) if str(r.get("started_at", ""))[11:16] >= "13:30"]
+    return bool(runs) and runs[-1].get("state") == "gave_up"
+
+
+def backup_took_over(backup_text: str, day: str) -> bool:
+    """備援的工作紀錄裡，今天有沒有「接手」的那一行。"""
+    return any(line.startswith(day) and (BACKUP_TOOK[0] in line or f"{BACKUP_TOOK[1]}：{day}" in line)
+               for line in backup_text.splitlines())
+
+
 def read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -128,6 +148,24 @@ def selftest() -> int:
     check("原因：出錯 → 寫永豐 API", "永豐" in reason({"runs": [{"started_at": "2026-11-27T14:00:00", "state": "error"}]},
                                                  "2026-11-27"))
     check("狀態檔沒有或壞掉 → 不會當掉", reason({}, "2026-11-27") and not still_running({"runs": ["壞"]}, now))
+    check("今天下午那次被擋到放棄 → 是", gave_up_today(gave, "2026-11-27"))
+    check("早上那次放棄、下午沒跑 → 不是（照舊馬上推）",
+          not gave_up_today({"runs": [{"started_at": "2026-11-27T09:41:00", "state": "gave_up"}]}, "2026-11-27"))
+    check("下午先放棄、之後補跑出錯 → 不是（看最後一次）",
+          not gave_up_today({"runs": gave["runs"] + [{"started_at": "2026-11-27T15:00:00", "state": "error"}]}, "2026-11-27"))
+    check("昨天的放棄不算今天、狀態檔壞掉不算", not gave_up_today(gave, "2026-11-28") and not gave_up_today({}, "2026-11-27")
+          and not gave_up_today({"runs": ["壞"]}, "2026-11-27"))
+    bl = ("2026-11-26 14:25:00  正式記分板今天被 Windows 擋到放棄（被擋 29 次）→ 做備援\n"
+          "2026-11-27 00:07:55  正式紀錄：補上 2026-11-26 備援那一行（【觀望】）\n")
+    check("備援紀錄只有昨天接手、今天只有補寫紀錄 → 今天不算接手", not backup_took_over(bl, "2026-11-27"))
+    check("備援紀錄有今天「做備援」→ 接手了",
+          backup_took_over(bl + "2026-11-27 14:25:00  正式記分板今天被 Windows 擋到放棄（被擋 29 次）→ 做備援\n", "2026-11-27"))
+    check("備援紀錄有今天「備援完成」→ 接手了", backup_took_over(bl + "2026-11-27 14:45:08  備援完成：2026-11-27 偏空 收 38,633\n", "2026-11-27"))
+    check("今天凌晨手動補前一天留下的「備援完成：前一天」→ 不算今天接手（2026-12-08 02:07 真的有這種行）",
+          not backup_took_over(bl + "2026-11-27 02:07:35  備援完成：2026-11-26 觀望 收 38,887\n", "2026-11-27"))
+    check("備援紀錄讀不到（空的）→ 沒接手", not backup_took_over("", "2026-11-27"))
+    check("備援補進記分板紀錄的那一行，算今天收盤後跑過",
+          after_close_runs("2026-11-27 14:45  資料2026-11-27  【偏空】  收38,633  〔備援：期交所日線〕\n", "2026-11-27") == ["14:45"])
     print("全部通過" if ok else "有項目沒過")
     return 0 if ok else 1
 
@@ -151,7 +189,19 @@ def main():
         print(f"✅ TXF 今日收盤後已跑過（{today} {runs[-1]}）")
         return 0
 
-    why = reason(read_status(), today)
+    status = read_status()
+    why = reason(status, today)
+    if gave_up_today(status, today):                    # 被擋到放棄：期交所備援會接手，先等它（它自己會推結論或失敗通知）
+        waited = 0
+        while True:
+            if backup_took_over(read_text(BACKUP_LOG), today) or after_close_runs(read_text(TXF_LOG), today):
+                print(f"✅ TXF 今天被 Windows 擋到放棄，期交所備援已接手（{today}）：這一則不推")
+                return 0
+            if dry or waited >= BACKUP_WAIT_MIN * 60:
+                break
+            time.sleep(30)
+            waited += 30
+        why += f"；期交所備援等了 {BACKUP_WAIT_MIN} 分鐘也沒有接手（備援排程 TXF-Scoreboard-Backup 可能沒在跑）"
     latest = latest_run_day(text)
     title = "⚠️ TXF 訊號今日未更新"
     body = (
