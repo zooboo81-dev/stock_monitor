@@ -705,5 +705,21 @@
   "tw_vix": 40.49,
   "us_vix": 24.61,
   "us_vix_date": "2026-12-14"
+ },
+ {
+  "date": "2026-12-16",
+  "taiex": 36866.52,
+  "taiex_pct": 2.12,
+  "maint_ratio": 152.76,
+  "margin_yi": 4196.47,
+  "margin_chg_yi": 16.01,
+  "coverage_pct": 99.91,
+  "up_count": 715,
+  "limit_up": 30,
+  "down_count": 281,
+  "limit_down": 0,
+  "tw_vix": 39.11,
+  "us_vix": 25.4,
+  "us_vix_date": "2026-12-15"
  }
 ]

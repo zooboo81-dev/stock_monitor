@@ -1,25 +1,25 @@
 {
- "last_date": "2026-12-15",
+ "last_date": "2026-12-16",
  "zones": {
   "maint": 1,
   "tw_vix": 2,
   "us_vix": 0
  },
  "latest": {
-  "date": "2026-12-15",
-  "taiex": 36102.06,
-  "taiex_pct": -2.5,
-  "maint_ratio": 146.64,
-  "margin_yi": 4180.46,
-  "margin_chg_yi": -16.08,
-  "coverage_pct": 99.96,
-  "up_count": 199,
-  "limit_up": 12,
-  "down_count": 797,
-  "limit_down": 3,
-  "tw_vix": 40.49,
-  "us_vix": 24.61,
-  "us_vix_date": "2026-12-14"
+  "date": "2026-12-16",
+  "taiex": 36866.52,
+  "taiex_pct": 2.12,
+  "maint_ratio": 152.76,
+  "margin_yi": 4196.47,
+  "margin_chg_yi": 16.01,
+  "coverage_pct": 99.91,
+  "up_count": 715,
+  "limit_up": 30,
+  "down_count": 281,
+  "limit_down": 0,
+  "tw_vix": 39.11,
+  "us_vix": 25.4,
+  "us_vix_date": "2026-12-15"
  },
- "updated_at": "2026-12-15T21:35:31+08:00"
+ "updated_at": "2026-12-16T21:35:31+08:00"
 }

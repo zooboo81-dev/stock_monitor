@@ -1611,6 +1611,13 @@
   "down_count": 281,
   "limit_down": 0,
   "usdtwd": 33.074,
-  "taiex": 36866.5195
+  "taiex": 36866.52,
+  "taiex_pct": 2.12,
+  "maint_ratio": 152.76,
+  "margin_yi": 4196.47,
+  "margin_chg_yi": 16.01,
+  "tw_vix": 39.11,
+  "us_vix": 25.4,
+  "us_vix_date": "2026-12-15"
  }
 }
