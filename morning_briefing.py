@@ -148,6 +148,7 @@ def main():
     # 分類停損狀態（套用 Trailing Stop = max(固定停損, trail 停損)）
     triggered = []   # 已跌破生效停損
     near_stop = []   # 距生效停損 < 3%
+    watch_stop = []  # 距生效停損 3～5%（黃燈）：2026-12-18 起盤中不即時推，改在這裡列（不影響上面兩類與鎖利）
     safe_locked = []  # 鎖利 > 20%
     bad_rows = []     # 個別一檔算不出來：記下來、略過，不讓整份晨報開天窗
     for _, r in portfolio.iterrows():
@@ -178,6 +179,8 @@ def main():
                 "stop": eff_sl, "pnl_pct": pnl_pct, "dist_pct": dist,
                 "tier": tier, "fixed_stop": fixed_sl, "trail_stop": trail_sl,
             }
+            if px > eff_sl and 3 <= dist < 5:
+                watch_stop.append(item)
             if px <= eff_sl:
                 triggered.append(item)
             elif dist < 3:
@@ -233,6 +236,12 @@ def main():
                 msg += f"\n• {it['name']} {it['code']}  停損 {it['stop']:.2f}（現 {it['price']:.2f}, 距 {it['dist_pct']:+.2f}%）"
     else:
         msg = regime_line + txf_line + ("" if bad_rows else "\n\n✓ 所有持倉安全")
+    if watch_stop:
+        msg += "\n\n🟡 留意（距停損 3～5%，盤中不再即時推）："
+        for it in sorted(watch_stop, key=lambda x: x["dist_pct"])[:5]:
+            msg += f"\n• {it['name']} {it['code']}  停損 {it['stop']:.2f}（現 {it['price']:.2f}, 距 {it['dist_pct']:+.2f}%）"
+        if len(watch_stop) > 5:
+            msg += f"\n…另 {len(watch_stop) - 5} 檔見儀表板"
     if bad_rows:
         msg += f"\n\n⚠️ {len(bad_rows)} 檔資料有問題、這次先略過：" + "、".join(bad_rows[:5])
 

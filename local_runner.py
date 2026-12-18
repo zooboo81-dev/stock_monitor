@@ -19,7 +19,8 @@
   python  local_runner.py selftest          # 在沙盒把每個工作試跑一遍（不推到手機），事先抓會當掉的
 
 失敗與恢復（2026-11-24 起）：
-  工作失敗 → 推「⚠️ 台股排程失敗」；之後重跑成功 → 再推「✅ 已恢復」，你就知道不用處理了。
+  工作失敗 → 推「⚠️ 台股排程失敗」；之後重跑成功 → 記一筆「✅ 已恢復」。
+  2026-12-18 起「✅ 已恢復」只寫進 local_runner.log、不推到手機（推播減量，老闆拍板；見 LOG_ONLY_TITLES）。
   同一項一天最多推 3 次失敗（時好時壞也不會一直吵；被 Windows 擋下、之後變成程式自己的錯時補推的「更正」不算在內）。
   被 Windows「智慧型應用程式控制」擋下（2026-12-04 起）：一開跑就被擋的那一輪不算失敗，5 分鐘後（下一輪）再試，
   最多試 1 小時（也不超過補跑時限，盤前的工作最晚試到 09:00）；期限到了還被擋才算一次失敗，
@@ -431,7 +432,22 @@ def is_trading_day(d: date) -> bool:
 MAX_FAIL_ALERTS_PER_DAY = 3      # 同一項工作一天最多推幾次「失敗」
 
 
+# 2026-12-18 推播減量（老闆拍板「兩批一起做」）：
+#   「✅ 台股排程恢復」內容本來就寫「不用處理」→ 只寫進 local_runner.log、不推到手機；失敗通知照推。
+#   失敗通知裡原本那句「恢復正常時會再推「✅ 已恢復」」送出前改成 RECOVER_NOTE_NEW，免得等一則不會來的通知。
+#   放在 _send（送出那一層）而不是 alert_job_recovered：排程器「什麼時候算失敗／恢復」的判斷完全沒變，
+#   runner_selftest.py 會把 _send 整個換掉，所以它看到的「推播」＝排程器決定要發的通知（含恢復）；
+#   真的會不會送到手機由這裡決定，另由 notify_reduce_selftest.py 驗。
+LOG_ONLY_TITLES = ("✅ 台股排程恢復",)
+RECOVER_NOTE_OLD = "恢復正常時會再推「✅ 已恢復」。"
+RECOVER_NOTE_NEW = "好了不會另外通知（之後沒再收到失敗＝已恢復；紀錄在 data/local_runner.log）。"
+
+
 def _send(title: str, body: str, silent: bool = False) -> None:
+    if title.startswith(LOG_ONLY_TITLES):
+        log(f"📝 只記錄、不推播：{title}｜{body[:200]}")
+        return
+    body = body.replace(RECOVER_NOTE_OLD, RECOVER_NOTE_NEW)
     log(f"📣 推播：{title}｜{body[:200]}")
     try:
         import telegram_notify

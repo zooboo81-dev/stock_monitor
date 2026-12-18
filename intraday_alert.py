@@ -8,13 +8,23 @@
   5. 持股盤中跌破停損
 
 同一警示一天只跳一次（避免疲勞轟炸）。
+
+2026-12-18 推播減量（老闆拍板「合併去重＋減少內容」；盤中警示本身保留）：
+  a. 同一輪掃描的新事件合併成「一則」推播：標題用這輪最嚴重的燈號，內文一行一項，
+     太長就截斷寫「另 N 項見儀表板」（每一項都還是完整寫進 data/intraday_alert.log）。
+  b. 跌破停損跨天記住（intraday_state.json 的 stop_notified）：推過的隔天起不再推；
+     站回停損之上、停損價改了、或賣掉了才忘記（之後再跌破會重新推）。新跌破照推。
+     狀態檔壞掉／讀不到 → 當作沒推過，照推（寧可多推、不要漏推）。
+     只有「每個平日都有親眼看到它還在停損下」才算同一次跌破：上次看到（last_seen）不是今天
+     或前一個平日（電腦沒開、抓不到價、平日休市）→ 中間可能站回又跌破，當新的跌破照推。
+  c. 黃燈（距停損 3～5%）不即時推，只寫 log；改由晨間摘要列出。橘燈、紅燈、大盤類照舊即時推。
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # pythonw 排程可能沒 stdout
@@ -59,7 +69,13 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    text = json.dumps(state, ensure_ascii=False)
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, STATE_FILE)            # 先寫暫存再換上：寫到一半當掉也不會留下半個檔
+    except OSError:
+        STATE_FILE.write_text(text, encoding="utf-8")
 
 
 def log(msg: str) -> None:
@@ -286,6 +302,120 @@ def check_conditions(
     return alerts
 
 
+# ---------------------------------------------------------------- 2026-12-18 推播減量
+LEVEL_RANK = {"🔴": 3, "🟠": 2, "🟡": 1}
+PUSH_BODY_MAX = 900          # Pushover 內文上限 1024 字，留一點給「另 N 項」那行
+QUIET_PREFIXES = ("near_stop_yellow_",)   # 只寫 log、不即時推（晨間摘要會列）
+
+
+def held_codes() -> set | None:
+    """目前真的有持股（股數 > 0）的代號；讀不到 → None（這時不清「已推過」的記憶，寧可少清）"""
+    try:
+        if not PORTFOLIO_FILE.exists():
+            return None
+        from holdings import load_positions
+        df = load_positions(PORTFOLIO_FILE, active_only=False)
+        return {str(c) for c, n in zip(df["code"], df["shares_n"]) if n > 0}
+    except Exception:
+        return None
+
+
+def _same_stop(prev, stop: float) -> bool:
+    """記憶裡的停損價跟現在一樣？記憶格式不對一律當「不一樣」→ 照推（寧可多推）"""
+    try:
+        return isinstance(prev, dict) and abs(float(prev["stop"]) - float(stop)) < 0.005
+    except Exception:
+        return False
+
+
+def _prev_weekday(d: date) -> date:
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _seen_continuously(prev, today: str) -> bool:
+    """上次親眼看到它還在停損下（last_seen；舊記憶沒有就用 since）是今天或前一個平日？
+    中間隔了沒看到的平日（電腦沒開、出國、抓不到價、平日休市）→ 那段時間可能站回又跌破，
+    回 False＝當新的跌破照推（寧可多推、不要漏推）。日期看不懂也回 False。"""
+    try:
+        seen = date.fromisoformat(str(prev.get("last_seen") or prev["since"]))
+        t = date.fromisoformat(today)
+    except Exception:
+        return False
+    return seen == t or seen == _prev_weekday(t)
+
+
+def plan_round(alerts: list, stocks: list, state: dict, held: set | None,
+               today: str) -> tuple[list, list]:
+    """決定這一輪哪些事件要推、哪些只記錄。會更新 state 的 alerted 與 stop_notified。
+    回傳 (to_push, quiet)：to_push＝[(key, level, msg)]；quiet＝[(key, level, msg, 為什麼不推)]"""
+    if not isinstance(state.get("alerted"), list):
+        state["alerted"] = []
+    memo = state.get("stop_notified")
+    if not isinstance(memo, dict):
+        memo = {}
+    state["stop_notified"] = memo
+    stops = {}
+    for s in stocks:
+        code = str(s["code"])
+        stops[code] = s["stop"]
+        # 站回停損之上 → 忘記「已推過」（之後再跌破要重新推）
+        if code in memo and s["stop"] > 0 and s["price"] > s["stop"]:
+            memo.pop(code, None)
+    if held is not None:
+        for code in list(memo):
+            if code not in held:          # 賣掉了
+                memo.pop(code, None)
+
+    to_push, quiet = [], []
+    for key, level, msg in alerts:
+        is_stop = key.startswith("stop_")
+        code = key[len("stop_"):] if is_stop else ""
+        stop = round(float(stops.get(code, 0) or 0), 2) if is_stop else 0.0
+        if key in state["alerted"]:
+            # 今天已處理過；跌破停損的要確保記憶還在（盤中站回又跌破的情況），並記下「今天還看到它在停損下」
+            if is_stop:
+                if _same_stop(memo.get(code), stop):
+                    memo[code]["last_seen"] = today
+                else:
+                    memo[code] = {"stop": stop, "since": today, "last_seen": today}
+            continue
+        state["alerted"].append(key)
+        if key.startswith(QUIET_PREFIXES):
+            quiet.append((key, level, msg, "黃燈只進晨間摘要"))
+            continue
+        if is_stop:
+            prev = memo.get(code)
+            if _same_stop(prev, stop) and _seen_continuously(prev, today):
+                prev["last_seen"] = today
+                quiet.append((key, level, msg, f"{prev.get('since', '之前')} 起已推過、還沒站回停損"))
+                continue
+            # 新跌破／停損價改了／中間有平日沒看到（可能站回又跌破）→ 照推，記憶從今天重算
+            memo[code] = {"stop": stop, "since": today, "last_seen": today}
+        to_push.append((key, level, msg))
+    return to_push, quiet
+
+
+def build_digest(items: list) -> tuple[str, str]:
+    """同一輪的事件合併成一則：(標題, 內文)。標題燈號＝這輪最嚴重的；最嚴重的排前面"""
+    items = sorted(items, key=lambda a: -LEVEL_RANK.get(a[1], 0))
+    worst = items[0][1]
+    if len(items) == 1:
+        return f"{worst} 盤中警示", items[0][2]
+    n = len(items)
+    lines, used = [], 0
+    for i, (_k, _lv, msg) in enumerate(items):
+        line = msg.replace("\n", "，")
+        if lines and used + len(line) + 1 > PUSH_BODY_MAX:
+            lines.append(f"…另 {n - i} 項見儀表板")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return f"{worst} 盤中警示（{n} 項）", "\n".join(lines)
+
+
 def send_toast(title: str, msg: str) -> None:
     """同時送 Windows Toast + Telegram"""
     # Windows Toast
@@ -315,8 +445,11 @@ def main():
 
     today = date.today().isoformat()
     state = load_state()
+    if not isinstance(state, dict):
+        state = {}
     if state.get("date") != today:
-        state = {"date": today, "alerted": []}
+        # 換日：「今天推過哪些」歸零；「跌破停損已推過」的記憶要留著（見檔頭 b）
+        state = {"date": today, "alerted": [], "stop_notified": state.get("stop_notified", {})}
 
     session = twse_session()
     taiex = fetch_taiex_live(session)
@@ -325,15 +458,15 @@ def main():
     stocks = fetch_portfolio_prices(session)
 
     alerts = check_conditions(taiex, taiex_ma, nq, stocks)
+    to_push, quiet = plan_round(alerts, stocks, state, held_codes(), today)
 
-    new_alerts = []
-    for key, level, msg in alerts:
-        if key in state["alerted"]:
-            continue
-        send_toast(f"{level} 盤中警示", msg)
-        log(msg)
-        state["alerted"].append(key)
-        new_alerts.append(msg)
+    for _key, _level, msg, why in quiet:
+        log(f"（不推播：{why}）{msg}")
+    if to_push:
+        title, body = build_digest(to_push)
+        send_toast(title, body)
+        for _key, _level, msg in to_push:
+            log(msg)
 
     save_state(state)
 
