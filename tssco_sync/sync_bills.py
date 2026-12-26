@@ -34,6 +34,7 @@ import imaplib
 import json
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 import zipfile
@@ -71,6 +72,17 @@ MARGIN_MAP = {"資買": ("買進", "融資"), "資賣": ("賣出", "融資"),  #
               "券賣": ("券賣", "融券"), "券買": ("券買", "融券")}
 SKIP_TYPES = {"預收款", "券差留置款", "券差留置"}  # 憑單上會出現但不是成交的列
 _NUM = r"-?[\d,]+(?:\.\d+)?"  # 憑單上的數字
+
+# 連 Gmail 途中斷線／逾時（2026-12-25 21:33 發生過一次 WinError 10060，整晚就沒同步）：從頭再試。
+# 排程最多讓這支跑 20 分鐘，所以重來之前要還有時間：開跑超過 NET_BUDGET 秒就不再重來。
+IMAP_TIMEOUT = 90          # Gmail 多久沒回應算斷線（秒）；不設的話會一直等到被排程砍掉
+NET_TRIES = 3              # 最多跑幾次（含第一次）
+NET_WAITS = (30, 90)       # 第 1、2 次斷線後各等幾秒
+NET_BUDGET = 11 * 60
+
+
+class NetError(Exception):
+    """連 Gmail 途中斷線或逾時：不是密碼錯、不是憑單看不懂，重來一次通常就好。"""
 
 
 # ───────────────────────── 小工具 ─────────────────────────
@@ -591,7 +603,7 @@ def main():
     pending = []  # (bill_date, stem, rows)
     failed_stems = set()  # 有附件讀不了的日期：就算同日別的附件成功，也不標已處理
     try:
-        M = imaplib.IMAP4_SSL("imap.gmail.com")
+        M = imaplib.IMAP4_SSL("imap.gmail.com", timeout=IMAP_TIMEOUT)
         M.login(user, pwd)
         M.select(all_mail_folder(M), readonly=True)
         # X-GM-RAW 不能放中文，主旨用 Python 再分
@@ -670,6 +682,8 @@ def main():
                     continue
                 pending.append((bill_date, stem, rows))
         M.logout()
+    except (imaplib.IMAP4.abort, OSError) as e:  # 斷線、逾時、查不到主機：交給 run() 從頭再試
+        raise NetError(f"{type(e).__name__}: {e}") from e
     except imaplib.IMAP4.error as e:
         log(f"❌ Gmail 登入失敗（請確認應用程式密碼）：{e}")
         if not test_mode:
@@ -748,11 +762,26 @@ def main():
     return 0
 
 
+def run():
+    """main() 外面包一層：連 Gmail 途中斷線就從頭再試。
+    重跑不會重複入帳：main() 每次都重讀 CSV 和已處理清單，斷線都發生在寫 CSV 之前。"""
+    t0 = time.monotonic()
+    for n in range(1, NET_TRIES + 1):
+        try:
+            return main()
+        except NetError as e:
+            wait = NET_WAITS[min(n, len(NET_WAITS)) - 1]
+            if n >= NET_TRIES or time.monotonic() - t0 + wait > NET_BUDGET:
+                raise NetError(f"連 Gmail 斷線，試了 {n} 次都沒過（{e}）") from e
+            log(f"⚠ 連 Gmail 途中斷線（第 {n} 次：{e}），{wait} 秒後從頭再試")
+            time.sleep(wait)
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(run())
     except Exception as e:
-        detail = f"{type(e).__name__}: {e}"  # 不用 repr：編碼錯誤的 repr 會帶出整串密碼
+        detail = str(e) if isinstance(e, NetError) else f"{type(e).__name__}: {e}"  # 不用 repr：編碼錯誤的 repr 會帶出整串密碼
         log(f"❌ 執行錯誤：{detail}")
         if not {"--test", "--dump"} & set(sys.argv):
             pushover(load_settings(), f"交割憑單同步中斷，這次沒有跑完：{detail}")
