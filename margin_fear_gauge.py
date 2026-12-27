@@ -197,12 +197,18 @@ def parse_breadth(mi_index: dict) -> dict:
 
 
 def fetch_tw_vix(sess, months: list[str]) -> dict[str, float]:
-    """期交所臺指選擇權波動率指數每日收盤（只提供近 3 個月）→ {YYYY-MM-DD: 值}"""
+    """期交所臺指選擇權波動率指數每日收盤（只提供近 3 個月）→ {YYYY-MM-DD: 值}
+
+    2026-12-25 起期交所網站對程式回 403，官方開放資料又沒有這一項 → 抓不到就留空，
+    等網站恢復由 vix_gaps 補回（推播等級用上次的，不會因為留空而歸零）。"""
     out: dict[str, float] = {}
     for ym in months:
         try:
             r = sess.get("https://www.taifex.com.tw/file/taifex/Dailydownload/vix/log2data/"
                          f"{ym}new.txt", timeout=30)
+            if r.status_code in (401, 403, 429):
+                print(f"  ⚠️ 台指 VIX 抓不到：期交所網站回 HTTP {r.status_code}（沒有官方開放資料可替代，等網站恢復再補）")
+                break
             if r.status_code != 200 or "404" in r.url:
                 continue
             for line in r.content.decode("big5", errors="ignore").splitlines():
@@ -242,14 +248,21 @@ def _months_for(iso_dates: list[str]) -> list[str]:
     return sorted(ms)
 
 
-def attach_vix(records: list[dict], sess) -> None:
-    """把台指 VIX（同日）與美股 VIX（該日以前最近一次收盤）補進 records"""
+def vix_gaps(hist: list[dict], today: str, days: int = 85) -> list[str]:
+    """歷史裡最近 days 天缺台指 VIX 的日子（期交所的檔只給近 3 個月）"""
+    lo = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
+    return [r["date"] for r in hist if lo <= r["date"] < today and r.get("tw_vix") is None]
+
+
+def attach_vix(records: list[dict], sess, gaps: list[str] | None = None) -> list[dict]:
+    """把台指 VIX（同日）與美股 VIX（該日以前最近一次收盤）補進 records。
+    gaps＝歷史裡缺台指 VIX 的日子；這次剛好抓得到的，回傳 [{date, tw_vix}] 給歷史檔補上"""
     if not records:
-        return
+        return []
     dates = [r["date"] for r in records]
     first = min(dates)
     prev_month = (datetime.strptime(first[:7] + "-01", "%Y-%m-%d") - timedelta(days=1))
-    tw = fetch_tw_vix(sess, _months_for(dates + [prev_month.strftime("%Y-%m-%d")]))
+    tw = fetch_tw_vix(sess, _months_for(dates + [prev_month.strftime("%Y-%m-%d")] + (gaps or [])))
     us = fetch_us_vix()
     us_dates = sorted(us)
     for r in records:
@@ -260,6 +273,7 @@ def attach_vix(records: list[dict], sess) -> None:
             r["us_vix"], r["us_vix_date"] = us[past[-1]], past[-1]
         else:
             r["us_vix"], r["us_vix_date"] = None, None
+    return [{"date": d, "tw_vix": tw[d]} for d in (gaps or []) if d in tw]
 
 
 # ---------------------------------------------------------------- 歷史 / 等級
@@ -413,8 +427,10 @@ def main() -> None:
             print(f"ℹ️ {rec['date']} 已處理過，跳過")
             return
 
-    attach_vix([rec], sess)
-    hist = load_history() if dry else merge_history([rec])
+    fills = attach_vix([rec], sess, vix_gaps(load_history(), rec["date"]))
+    if fills:
+        print(f"  補回台指 VIX {len(fills)} 天：" + "、".join(f["date"] for f in fills))
+    hist = load_history() if dry else merge_history(fills + [rec])
     policy = _load_policy()
     print(f"=== {rec['date']} ===")
     print(f"  上市融資維持率 {rec['maint_ratio']}%｜融資 {rec['margin_yi']} 億（{rec['margin_chg_yi']:+} 億）"

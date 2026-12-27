@@ -16,6 +16,11 @@
   8 外資現貨買賣超    證交所 BFI82U
 參考、不計分：台指 VIX、美股 VIX
 
+期交所網站 2026-12-25 起對程式回 403（機器人檢查頁，不可以繞過）。3、4、5 項照舊先抓網站，
+抓不到才改用期交所官方開放資料 openapi.taifex.com.tw（跟網站同一份數字；P/C 比一次給約一個月，
+另外兩項只給最新一個交易日）。台指 VIX 沒有官方開放資料，只能等網站恢復（margin_fear_gauge 會自動補回）。
+改了抓資料這一段 → 跑 bottom_source_selftest.py（不連網）。
+
 用法：
   python bottom_scorecard.py               # 雲端排程：補最近資料 → 計分 → 跨門檻才推播
   python bottom_scorecard.py --quiet       # 補資料＋計分＋存檔，不推播
@@ -33,6 +38,7 @@ import os
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 # 桌機 pythonw 排程沒 stdout；雲端 Linux 有，這段仍安全
@@ -64,6 +70,15 @@ KEEP_DAYS = 180
 LIT_SCORE = {"yes": 1.0, "partial": 0.5, "no": 0.0, "na": 0.0}
 LIT_MARK = {"yes": "●", "partial": "◐", "no": "○", "na": "·"}
 TAIFEX = "https://www.taifex.com.tw/cht/3/"
+TAIFEX_API = "https://openapi.taifex.com.tw/v1/"
+API_INST = "MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate"   # 三大法人－各期貨契約
+API_FUT = "DailyMarketReportFut"      # 期貨每日行情（小台未沖銷量）
+API_PC = "PutCallRatio"               # 臺指選擇權 P/C 比（約一個月）
+API_TRIES, API_TIMEOUT, API_WAIT = 2, (10, 30), 5
+TAIFEX_KEYS = ("fut_foreign_net", "retail_ratio", "pc_oi_ratio")
+TRADED = ("fut_foreign_net", "maint_ratio", "foreign_spot_yi")      # 有其中一項＝那天有開盤
+TAIFEX_IDS = ("foreign_futures_net_short", "retail_mtx_long_short", "pc_oi_ratio")
+GAP_DAYS = 60       # 被擋期間漏掉的日子，網站恢復後最多往回補幾天
 
 # 回測對照的歷史大底（收盤低點日；2026 年 7 月由資料自動找）
 BOTTOMS = [
@@ -116,11 +131,25 @@ def merge(daily: dict, d: str, fields: dict) -> None:
 
 
 # ---------------------------------------------------------------- 資料抓取
+class SiteDown(Exception):
+    """期交所網站抓不到（被擋，或連試 3 次都連不上）→ 這一輪不再打網站，改用官方開放資料"""
+
+
+class EndpointDown(Exception):
+    """網站連得上，但這一個下載點一直回錯（5xx 之類）→ 只跳過它，別的照抓"""
+
+
 def _taifex_table(sess, endpoint: str, form: dict) -> list[dict]:
-    """期交所 CSV 下載 → list[dict]（用表頭對欄位，不寫死欄位順序）。查無資料回 []"""
+    """期交所 CSV 下載 → list[dict]（用表頭對欄位，不寫死欄位順序）。查無資料回 []；抓不到丟 SiteDown／EndpointDown"""
+    err, code = None, 0
     for attempt in range(3):
+        code = 0
         try:
             r = sess.post(TAIFEX + endpoint, data=form, timeout=60)
+            if r.status_code in (401, 403, 429):
+                # 網站明白拒絕程式：再試也一樣，而且不該一直敲（以前會重試 60 次、拖 6 分鐘）
+                raise SiteDown(f"{endpoint} 回 HTTP {r.status_code}")
+            code = r.status_code
             r.raise_for_status()
             txt = r.content.decode("cp950", errors="replace")
             rows = [row for row in csv.reader(io.StringIO(txt)) if row]
@@ -128,10 +157,15 @@ def _taifex_table(sess, endpoint: str, form: dict) -> list[dict]:
                 return []          # 查無資料（假日／區間外）期交所會回 HTML 訊息
             head = [h.strip() for h in rows[0]]
             return [dict(zip(head, [c.strip() for c in row])) for row in rows[1:]]
+        except SiteDown:
+            raise
         except Exception as e:  # noqa: BLE001
+            err = e
             print(f"  ⚠️ 期交所 {endpoint} 重試 {attempt + 1}/3：{e}")
             time.sleep(6)
-    return []
+    if code >= 400:
+        raise EndpointDown(f"{endpoint} 連試 3 次都回 HTTP {code}")
+    raise SiteDown(f"{endpoint} 連試 3 次都失敗（{type(err).__name__}）")
 
 
 def _taifex_range(sess, endpoint: str, extra: dict, x: date, y: date) -> list[dict]:
@@ -157,28 +191,59 @@ def _chunks(a: date, b: date, days: int = 28):
 
 
 def fetch_taifex(sess, a: date, b: date) -> dict[str, dict]:
-    """外資台指期淨未平倉、三大法人小台淨未平倉、小台未沖銷量（→散戶多空比）、P/C 未平倉比"""
+    """外資台指期淨未平倉、三大法人小台淨未平倉、小台未沖銷量（→散戶多空比）、P/C 未平倉比
+
+    先抓期交所網站；網站抓不到、或某一項整段都沒有，才用官方開放資料補（網站有的不蓋）。"""
     out: dict[str, dict] = {}
+    why = ""
+    try:
+        why = _fetch_taifex_site(sess, a, b, out)
+    except SiteDown as e:
+        why = f"期交所網站抓不到（{e}）"
+    lack = [k for k in TAIFEX_KEYS if not any(f.get(k) is not None for f in out.values())]
+    if not why and lack:
+        why = "期交所網站整段沒有 " + "、".join(lack)
+    if why:
+        print(f"  ⚠️ {why}，改用官方開放資料")
+        for d, f in fetch_taifex_api(sess, a, b).items():
+            merge(out, d, {k: v for k, v in f.items() if out.get(d, {}).get(k) is None})
+    return out
+
+
+def _fetch_taifex_site(sess, a: date, b: date, out: dict[str, dict]) -> str:
+    """期交所網站的區間下載，抓到的直接併進 out（中途被擋時，前面抓到的還留著）。
+    回傳：有下載點壞掉的話，說明是哪幾個（空字串＝都正常）"""
     num = mfg._num
+    broken: dict[tuple, str] = {}
+
+    def table(endpoint: str, extra: dict, x: date, y: date) -> list[dict]:
+        key = (endpoint, extra.get("commodityId"))
+        if key in broken:
+            return []
+        try:
+            return _taifex_range(sess, endpoint, extra, x, y)
+        except EndpointDown as e:
+            broken[key] = str(e)
+            return []
 
     def _placeholder(r: dict) -> bool:
         # 11/20 實測：當天資料還沒公布前，期交所會先回一列多空未平倉都是 0 的空殼，不能當成真的 0 口
         return not num(r.get("多方未平倉口數")) and not num(r.get("空方未平倉口數"))
 
     for x, y in _chunks(a, b):
-        for r in _taifex_range(sess, "futContractsDateDown", {"commodityId": "TXF"}, x, y):
+        for r in table("futContractsDateDown", {"commodityId": "TXF"}, x, y):
             if str(r.get("身份別", "")).startswith("外資") and not _placeholder(r):
                 v = num(r.get("多空未平倉口數淨額"))
                 if v is not None:
                     merge(out, _slash_iso(r["日期"]), {"fut_foreign_net": int(v)})
         inst: dict[str, float] = {}
-        for r in _taifex_range(sess, "futContractsDateDown", {"commodityId": "MXF"}, x, y):
+        for r in table("futContractsDateDown", {"commodityId": "MXF"}, x, y):
             v = num(r.get("多空未平倉口數淨額"))
             if v is not None and r.get("日期", "")[:1].isdigit() and not _placeholder(r):
                 d = _slash_iso(r["日期"])
                 inst[d] = inst.get(d, 0) + v
         oi: dict[str, float] = {}
-        for r in _taifex_range(sess, "futDataDown", {"down_type": "1", "commodity_id": "MTX"}, x, y):
+        for r in table("futDataDown", {"down_type": "1", "commodity_id": "MTX"}, x, y):
             # 只算一般時段、單一月份（價差單「202611/202612」不算）
             if (r.get("契約") == "MTX" and "/" not in r.get("到期月份(週別)", "/")
                     and r.get("交易時段", "一般") == "一般"):
@@ -190,12 +255,131 @@ def fetch_taifex(sess, a: date, b: date) -> dict[str, dict]:
             merge(out, d, {"mxf_inst_net": int(net)})
             if oi.get(d):
                 merge(out, d, {"mtx_oi": int(oi[d]), "retail_ratio": round(-net / oi[d] * 100, 2)})
-        for r in _taifex_range(sess, "pcRatioDown", {}, x, y):
+        for r in table("pcRatioDown", {}, x, y):
             v = num(r.get("買賣權未平倉量比率%"))
             if v is not None and r.get("日期", "")[:1].isdigit():
                 merge(out, _slash_iso(r["日期"]), {"pc_oi_ratio": v})
         time.sleep(1.5)
+    return ("期交所網站有下載點壞掉（" + "、".join(broken.values()) + "）") if broken else ""
+
+
+# ---- 期交所官方開放資料（openapi.taifex.com.tw）
+def _api_iso(s) -> str:
+    return datetime.strptime(str(s).strip(), "%Y%m%d").date().isoformat()
+
+
+def _api_rows(sess, name: str) -> tuple[list[dict], str]:
+    """→ (每一列, 檔案時間『MM-DD HH:MM』)。抓不到或不是表格就丟例外"""
+    err = None
+    for attempt in range(API_TRIES):
+        try:
+            r = sess.get(TAIFEX_API + name, timeout=API_TIMEOUT,
+                         headers={"User-Agent": "stock-monitor", "Accept": "application/json"})
+            r.raise_for_status()
+            rows = json.loads(r.content.decode("utf-8-sig"))
+            if not isinstance(rows, list) or not rows or not all(isinstance(x, dict) for x in rows):
+                raise ValueError("回的不是表格")
+            try:
+                at = parsedate_to_datetime(r.headers["Last-Modified"]).astimezone(TW_TZ).strftime("%m-%d %H:%M")
+            except Exception:  # noqa: BLE001
+                at = "不明"
+            return rows, at
+        except Exception as e:  # noqa: BLE001
+            err = e
+            if attempt + 1 < API_TRIES:
+                time.sleep(API_WAIT)
+    raise RuntimeError(f"{type(err).__name__}: {err}")
+
+
+def parse_api_inst(rows: list[dict]) -> dict[str, dict]:
+    """三大法人各期貨契約 → 外資台指期淨未平倉、三大法人小台淨未平倉。
+    多空都是 0 的是還沒公布的空殼（同網站）；多 − 空 ≠ 淨額、或小台不是三個身份別都到齊，那一天就不收"""
+    num, foreign, mini, bad = mfg._num, {}, {}, set()
+    for r in rows:
+        name, who = str(r["ContractCode"]).strip(), str(r["Item"]).strip()
+        if name not in ("臺股期貨", "小型臺指期貨"):
+            continue
+        d = _api_iso(r["Date"])
+        lo, sh, net = (num(r[f"OpenInterest({k})"]) for k in ("Long", "Short", "Net"))
+        is_foreign = who.startswith("外資")
+        if name == "臺股期貨" and not is_foreign:
+            continue
+        if None in (lo, sh, net) or lo - sh != net:
+            bad.add((name, d))
+        elif name == "臺股期貨":
+            if lo or sh:
+                foreign[d] = int(net)
+        else:
+            mini.setdefault(d, {})[who] = (lo, sh, net)
+    out: dict[str, dict] = {}
+    for d, v in foreign.items():
+        if ("臺股期貨", d) not in bad:
+            merge(out, d, {"fut_foreign_net": v})
+    for d, by in mini.items():
+        if ("小型臺指期貨", d) in bad or len(by) != 3 or not any(lo or sh for lo, sh, _ in by.values()):
+            continue
+        merge(out, d, {"mxf_inst_net": int(sum(n for _, _, n in by.values()))})
     return out
+
+
+def parse_api_oi(rows: list[dict]) -> dict[str, int]:
+    """期貨每日行情 → 小台未沖銷量合計（一般時段、單一月份，價差單不算；跟網站同一個算法）"""
+    oi: dict[str, float] = {}
+    for r in rows:
+        if (str(r["Contract"]).strip() == "MTX" and "/" not in str(r["ContractMonth(Week)"])
+                and str(r["TradingSession"]).strip() == "一般"):
+            v = mfg._num(r["OpenInterest"])
+            if v is not None:
+                d = _api_iso(r["Date"])
+                oi[d] = oi.get(d, 0) + v
+    return {d: int(v) for d, v in oi.items() if v > 0}
+
+
+def parse_api_pc(rows: list[dict]) -> dict[str, float]:
+    """臺指選擇權 P/C 比 → {日期: 未平倉比 %}（跟 賣權÷買權 對不起來的那天不收）"""
+    out: dict[str, float] = {}
+    for r in rows:
+        v, put, call = (mfg._num(r[k]) for k in ("PutCallOIRatio%", "PutOI", "CallOI"))
+        if v and put and call and abs(put / call * 100 - v) <= 0.02:
+            out[_api_iso(r["Date"])] = v
+    return out
+
+
+def fetch_taifex_api(sess, a: date, b: date) -> dict[str, dict]:
+    """官方開放資料 → 跟網站同樣欄位的 {日期: {...}}；三個資料集各自獨立，一個壞了不影響別的"""
+    got, seen = {}, []
+    for name, label, parse in ((API_INST, "三大法人", parse_api_inst), (API_FUT, "期貨行情", parse_api_oi),
+                               (API_PC, "P/C 比", parse_api_pc)):
+        try:
+            rows, at = _api_rows(sess, name)
+            got[name] = {d: v for d, v in parse(rows).items() if a.isoformat() <= d <= b.isoformat()}
+            newest = max((_api_iso(r["Date"]) for r in rows), default="—")
+            seen.append(f"{label} {newest}（檔案 {at}）" + ("" if got[name] else "沒有可用的數字"))
+        except Exception as e:  # noqa: BLE001
+            got[name] = {}
+            seen.append(f"{label} 抓不到（{type(e).__name__}: {str(e)[:120]}）")
+        time.sleep(0.5)
+    print("  官方開放資料：" + "、".join(seen))
+    out: dict[str, dict] = {}
+    for d, f in got[API_INST].items():
+        merge(out, d, f)
+        oi = got[API_FUT].get(d)
+        if oi and f.get("mxf_inst_net") is not None:      # 兩份檔要是同一天的才算散戶比
+            merge(out, d, {"mtx_oi": oi, "retail_ratio": round(-f["mxf_inst_net"] / oi * 100, 2)})
+    for d, v in got[API_PC].items():
+        merge(out, d, {"pc_oi_ratio": v})
+    return out
+
+
+def taifex_start(daily: dict, start: date, end: date) -> date:
+    """期交所這次從哪一天抓起：平常往回補一週；最近 GAP_DAYS 天內有交易日缺數字（被擋時漏掉的）就從那天抓起"""
+    have = sorted(d for d in daily if daily[d].get("fut_foreign_net") is not None)
+    if not have:
+        return start
+    t = _d(have[-1]) - timedelta(days=7)
+    lo = (end - timedelta(days=GAP_DAYS)).isoformat()
+    gaps = [d for d in daily if lo <= d < have[-1] and any(daily[d].get(k) is None for k in TAIFEX_KEYS)]
+    return max(start, min([t] + [_d(d) for d in gaps]))
 
 
 def fetch_foreign_spot(sess, ymd: str) -> float | None:
@@ -296,15 +480,21 @@ def update_daily(sess, daily: dict, start: date, end: date, twse_days: int = 12)
             merge(daily, r["date"], {k: r.get(k) for k in (
                 "taiex", "taiex_pct", "maint_ratio", "margin_yi", "margin_chg_yi",
                 "limit_down", "limit_up", "down_count", "up_count", "tw_vix", "us_vix", "us_vix_date")})
-    # 2) 期交所（區間下載；已有的只往回補一週）
-    have = sorted(d for d in daily if daily[d].get("fut_foreign_net") is not None)
-    t_start = max(start, _d(have[-1]) - timedelta(days=7)) if have else start
+    # 2) 期交所（區間下載；已有的只往回補一週，中間有漏才補更遠）
+    t_start = taifex_start(daily, start, end)
     print(f"  期交所 {t_start} ～ {end}")
     for d, f in fetch_taifex(sess, t_start, end).items():
         merge(daily, d, f)
     # 3) 證交所逐日（外資現貨、跌停家數）：只補缺的、最近 twse_days 個交易日
+    #    期交所的數字可能隔天才有（改用開放資料時），所以今天是不是交易日也問證交所：下午 3 點後查得到外資買賣超就是
+    now = datetime.now(TW_TZ)
+    if end == now.date() and end.weekday() < 5 and now.hour >= 15 \
+            and all(daily.get(e_iso, {}).get(k) is None for k in TRADED):
+        v = fetch_foreign_spot(sess, e_iso.replace("-", ""))
+        if v is not None:
+            merge(daily, e_iso, {"foreign_spot_yi": v})
     trading = sorted(d for d in daily if s_iso <= d <= e_iso
-                     and (daily[d].get("fut_foreign_net") is not None or daily[d].get("maint_ratio") is not None))
+                     and any(daily[d].get(k) is not None for k in TRADED + ("pc_oi_ratio",)))
     for d in trading[-twse_days:]:
         ymd = d.replace("-", "")
         if daily[d].get("foreign_spot_yi") is None:
@@ -623,7 +813,12 @@ def build_card(daily: dict, policy: dict, upto: str | None = None) -> dict:
         verdict = f"已達 {th} 分門檻：資料包規則＝可以放大部位"
     else:
         verdict = f"未達 {th} 分門檻：資料包規則＝維持小部位、照跌幅分批"
+    late = [i for i in ev["indicators"] if i["id"] in TAIFEX_IDS and i["as_of"] and i["as_of"] < upto]
+    lag = ("、".join(f"{i['name']} {_md(i['as_of'])}" for i in late) + " 的，還沒更新") if late else ""
+    if lag:
+        verdict += f"（{lag}，補齊後分數可能會變）"
     return {
+        **({"lag_note": lag} if lag else {}),
         "as_of": upto,
         "generated_at": datetime.now(TW_TZ).isoformat(timespec="seconds"),
         "score": ev["score"], "max": ev["max"], "available": ev["available"],
@@ -648,15 +843,16 @@ def summary_line(card: dict | None = None) -> str:
     card = card if card is not None else _read_json(CARD_FILE, {})
     if not card.get("indicators"):
         return ""
+    lag = f"；{card['lag_note']}" if card.get("lag_note") else ""
     lit = [f"{i['name']}{LIT_MARK[i['lit']]}" for i in card["indicators"]
            if i["core"] and i["lit"] in ("yes", "partial")]
     if card.get("active") is False:
         # 沒跌深時分數只供參考，不要寫「門檻」讓人誤會成進場訊號
         dd = (card.get("taiex") or {}).get("dist_peak_pct")
         return (f"🎯 抄底計分卡 {card['score']:g}/{card['max']}（大盤距高點 {_pct_txt(dd)}，未跌深，只供參考；"
-                f"資料 {_md(card['as_of'])}）")
+                f"資料 {_md(card['as_of'])}{lag}）")
     status = f"已達門檻 {card['threshold']}" if card.get("reached") else f"門檻 {card['threshold']}"
-    return (f"🎯 抄底計分卡 {card['score']:g}/{card['max']}（{status}，資料 {_md(card['as_of'])}）"
+    return (f"🎯 抄底計分卡 {card['score']:g}/{card['max']}（{status}，資料 {_md(card['as_of'])}{lag}）"
             f"｜{'、'.join(lit) if lit else '8 項都還沒亮'}")
 
 
@@ -702,6 +898,8 @@ def maybe_push(card: dict, prev: dict, policy: dict, send: bool) -> None:
         + "／".join(f"-{p}%" for p in card.get("tranches_pct", [])) + " 分批"
     if bear.get("reserve_twd"):
         body += f"\n🎒 空頭彈藥：已投 {(bear.get('deployed_twd') or 0) / 1e4:,.0f} 萬 / {bear['reserve_twd'] / 1e4:,.0f} 萬"
+    if card.get("lag_note"):
+        body += f"\n⏳ {card['lag_note']}，補齊後分數可能會變"
     body += "\nℹ️ 指標只是歷史對照，不保證見底"
     print("\n----- 推播內容 -----\n" + title + "\n" + body + "\n--------------------")
     if send:
