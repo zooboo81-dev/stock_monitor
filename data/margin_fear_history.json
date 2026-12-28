@@ -392,7 +392,8 @@
   "margin_chg_yi": -157.77,
   "coverage_pct": 99.96,
   "us_vix": 22.91,
-  "us_vix_date": "2026-11-16"
+  "us_vix_date": "2026-11-16",
+  "tw_vix": 49.55
  },
  {
   "date": "2026-11-18",
@@ -817,5 +818,21 @@
   "tw_vix": 37.88,
   "us_vix": 15.68,
   "us_vix_date": "2026-12-23"
+ },
+ {
+  "date": "2026-12-28",
+  "taiex": 37870.34,
+  "taiex_pct": -0.45,
+  "maint_ratio": 152.86,
+  "margin_yi": 4177.34,
+  "margin_chg_yi": -26.62,
+  "coverage_pct": 100.0,
+  "up_count": 260,
+  "limit_up": 16,
+  "down_count": 735,
+  "limit_down": 7,
+  "tw_vix": 39.72,
+  "us_vix": 14.82,
+  "us_vix_date": "2026-12-24"
  }
 ]
