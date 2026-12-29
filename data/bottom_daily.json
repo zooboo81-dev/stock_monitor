@@ -1767,5 +1767,19 @@
   "tw_vix": 39.72,
   "us_vix": 14.82,
   "us_vix_date": "2026-12-24"
+ },
+ "2026-12-29": {
+  "fut_foreign_net": -101994,
+  "mxf_inst_net": -7499,
+  "mtx_oi": 28360,
+  "retail_ratio": 26.44,
+  "pc_oi_ratio": 63.76,
+  "foreign_spot_yi": 224.44,
+  "up_count": 832,
+  "limit_up": 40,
+  "down_count": 167,
+  "limit_down": 0,
+  "usdtwd": 33.031,
+  "taiex": 38774.4414
  }
 }
