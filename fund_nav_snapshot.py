@@ -16,8 +16,14 @@
      - 一檔都沒抓到（公會連不上，或頁面格式改了）→ 不覆蓋舊檔、回傳 1（排程會推「失敗」，戰情室照樣用上次的快照）
   快照不倒退：同一檔基金只會被「日期一樣或更新」的淨值蓋掉。
 
+補抓（2026-12-06～07、2027-01-02 都碰過公會網站出錯好幾分鐘以上；排程同一個時刻只試 2 次、隔 5 分鐘，會一起撲空）：
+  排程在 07:40、21:40 之外多排 13:50、18:50、23:00，帶 --if-needed：這一段時間已經完整抓到過就不連網、直接結束；
+  前面那次失敗、或有哪一天沒查到，才真的再抓一次。一天分兩段：EVENING 之前、之後（晚上各家投信才公布當天的）。
+  早上公會還沒開「今天」那一頁（2026-11-29～2027-01-02 的紀錄，早上每次都這樣、晚上都正常）→ EVENING 之前只缺今天這一頁仍算完整。
+
 用法：
-  py -3 -X utf8 fund_nav_snapshot.py               # 排程用
+  py -3 -X utf8 fund_nav_snapshot.py               # 一定重抓
+  py -3 -X utf8 fund_nav_snapshot.py --if-needed   # 排程用：這一段時間已經完整抓到過就跳過
   py -3 -X utf8 fund_nav_snapshot.py --dry-run     # 照抓、只印摘要（日期、檔數），不寫檔
   py -3 -X utf8 fund_nav_snapshot.py --out 路徑    # 寫到別處（測試用）
   py -3 -X utf8 fund_nav_snapshot.py --selftest    # 不連網，用假資料檢查解析與合併
@@ -60,6 +66,7 @@ MIN_FUNDS = 1000        # 全部加起來少於這麼多檔＝頁面格式八成
 KEEP_DAYS = 15          # 這次沒抓到的基金，舊淨值在幾天內才沿用；更舊的丟掉
 NEED_COLS = ("受益憑證代號", "基金名稱", "幣別", "淨值")
 OPT_COMPANY = "公司名稱"   # 有就順便存（對基金代號時，比名字前要先把公司名拿掉）
+EVENING = "21:30"          # --if-needed 把一天分成兩段的時刻：要在 21:40 那次之前（改時刻表的晚上那次時，這裡要跟著看）
 HTTP_TIMEOUT = (15, 45)    # 連線、讀取各最多等幾秒（公會很慢時不要卡住整個排程）
 
 
@@ -126,6 +133,10 @@ def hidden_fields(page: str) -> dict:
     return out
 
 
+def no_header(d: date) -> str:
+    return f"{d:%m/%d} 公會結果頁的表頭認不得（頁面可能改版）"
+
+
 # ---------------------------------------------------------------- 抓
 class Sitca:
     """公會查詢頁：先 GET 拿表單的隱藏欄位，再 POST「日期＋所有公司」。"""
@@ -164,7 +175,7 @@ class Sitca:
         if F_DATE not in r.text:
             return {}, f"{d:%m/%d} 公會回的不是查詢頁（頁面可能改版）"
         if not has_header(r.text):                # 假日也有表頭（只是沒有資料列）；連表頭都認不得＝改版，不可以當成「那天沒資料」
-            return {}, f"{d:%m/%d} 公會結果頁的表頭認不得（頁面可能改版）"
+            return {}, no_header(d)
         if echoed_date(r.text) != d.strftime("%Y%m%d"):
             # 結果頁會把查的日期回填在日期欄；不一樣＝公會沒有照我們要的日期回（改版後忽略日期？）→ 不可以把別天的淨值標成這一天
             return {}, f"{d:%m/%d} 公會回的不是這一天的資料（頁面可能改版）"
@@ -215,6 +226,28 @@ def merge(navs: dict, prev: dict, today: date) -> tuple[dict, int, int]:
                      "cur": str(old.get("cur") or ""), "date": od.isoformat()}
         n_keep += 1
     return out, n_keep, n_drop
+
+
+def is_complete(why: str, today: date, now: datetime) -> bool:
+    """這次算不算完整抓到（補抓時可以跳過）。why＝collect 回的最後一個問題。
+    EVENING 之前只缺「今天那頁還沒開」也算：collect 從今天往回查，最後一個問題就是今天的＝其他天都沒問題。
+    連不上、別天出錯、晚上了今天那頁還認不得（可能真的改版）→ 都不算"""
+    return not why or (why == no_header(today) and now.strftime("%H:%M") < EVENING)
+
+
+def got_this_period(prev: dict, now: datetime) -> bool:
+    """上一份快照是不是「這一段時間」（今天 EVENING 之前／之後）完整抓到的 → True＝這次補抓可以跳過。
+    看不懂、沒有 complete 記號（舊版寫的、或有哪一天沒查到）、時間在未來 → 一律 False（寧可多抓一次）"""
+    if prev.get("complete") is not True or not isinstance(prev.get("navs"), dict) or not prev.get("navs"):
+        return False
+    try:
+        at = datetime.strptime(str(prev.get("fetched_at")), "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    now = now.replace(tzinfo=None)
+    if at > now or at.date() != now.date():
+        return False
+    return now.strftime("%H:%M") < EVENING or at.strftime("%H:%M") >= EVENING
 
 
 # ---------------------------------------------------------------- 自我檢查（不連網）
@@ -277,15 +310,106 @@ def selftest() -> int:
           and "D" not in merged and "E" not in merged and "F" not in merged and n_keep == 2 and n_drop == 3)
     tag = '<input name="' + F_DATE + '" type="text" value="20300103" id="x" />'
     check("讀得到結果頁回填的查詢日期；沒有日期欄 → None", echoed_date("<form>" + tag + "</form>") == "20300103" and echoed_date("<form></form>") is None)
+
+    # --if-needed：這一段時間抓到過才跳過
+    def snap_at(ts, **kw):
+        return {"fetched_at": ts, "complete": True, "navs": {"A": {}}, **kw}
+
+    def at(hm, day=4):
+        return datetime(2030, 1, day, int(hm[:2]), int(hm[3:]), 0, tzinfo=TW_TZ)
+    morning = snap_at("2030-01-04T07:41:00")
+    check("補抓：早上抓到了 → 13:50、18:50 跳過；21:40 照樣抓", got_this_period(morning, at("13:50"))
+          and got_this_period(morning, at("18:50")) and not got_this_period(morning, at("21:40")))
+    check("補抓：晚上抓到了 → 23:00 跳過；隔天 07:40 照樣抓", got_this_period(snap_at("2030-01-04T21:41:00"), at("23:00"))
+          and not got_this_period(snap_at("2030-01-04T21:41:00"), at("07:40", 5)))
+    check("補抓：早上沒抓到（快照還是昨晚的）→ 13:50 真的抓；18:50 抓到的不能讓 21:40 跳過",
+          not got_this_period(snap_at("2030-01-03T21:41:00"), at("13:50"))
+          and not got_this_period(snap_at("2030-01-04T18:51:00"), at("21:40")))
+    check("補抓：有哪一天沒查到、舊版沒記號、空的、時間壞掉或在未來 → 都不跳過",
+          not any(got_this_period(p, at("13:50")) for p in (
+              snap_at("2030-01-04T07:41:00", complete=False), {"fetched_at": "2030-01-04T07:41:00", "navs": {"A": {}}}, {},
+              snap_at("2030-01-04T07:41:00", navs={}), snap_at("壞的"), snap_at(None), snap_at("2030-01-04T14:00:00"))))
+
+    # 整條主流程走一天（假的公會、假的時間、寫暫存檔）：早上公會掛掉 → 下午自己補回來 → 之後不再打擾公會
+    import contextlib
+    import io
+    import tempfile
+    g = globals()
+    keep = {k: g[k] for k in ("Sitca", "taiwan_today", "now_tw", "MIN_FUNDS")}
+    env = os.environ.pop("STOCK_SELFTEST", None)
+    calls = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "navs.json"
+
+            def run(hm, bad=(), closed=(), args=("--if-needed",), day=4):
+                """bad＝哪幾天連不上（True＝全部）；closed＝哪幾天的頁還沒開；回傳 (結束代碼, 有沒有連公會, 快照)"""
+                class S(Sitca):
+                    def __init__(self):
+                        pass
+
+                    def day(self, d):
+                        calls.append(d)
+                        if bad is True or d in bad:
+                            return {}, f"{d:%m/%d} 連不上公會（測試）"
+                        if d in closed:
+                            return {}, no_header(d)
+                        if d.weekday() >= 5:
+                            return {}, ""
+                        return {"A": {"name": "a", "nav": 1.0 + d.day, "cur": "TWD", "date": d.isoformat()}}, ""
+                g.update(Sitca=S, taiwan_today=lambda: date(2030, 1, 4), now_tw=lambda: at(hm, day), MIN_FUNDS=1)
+                calls.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main([*args, "--out", str(out)])
+                g["Sitca"] = keep["Sitca"]
+                return rc, bool(calls), load_json(out)
+            check("一天走一遍：07:40 公會掛掉 → 失敗、不寫檔", run("07:40", True) == (1, True, {}))
+            rc, asked, s = run("13:50")
+            check("一天走一遍：13:50 自己補回來", rc == 0 and asked and s.get("complete") is True and s.get("as_of") == "2030-01-04")
+            check("一天走一遍：18:50 已經有了 → 不連公會、算成功", run("18:50")[:2] == (0, False))
+            rc, asked, s = run("21:40", {date(2030, 1, 4)})
+            check("一天走一遍：21:40 只有當天沒查到 → 快照記「不完整」、23:00 會再抓", asked and s.get("complete") is False
+                  and run("23:00")[:2] == (0, True) and run("23:05")[:2] == (0, False))
+            check("不帶 --if-needed（手動）→ 剛抓過也一定重抓", run("23:10", args=())[:2] == (0, True))
+            out.unlink()
+            t4, t3 = date(2030, 1, 4), date(2030, 1, 3)
+            rc, asked, s = run("07:40", closed={t4})
+            check("平常日早上：只有今天那頁還沒開 → 算完整，13:50、18:50 不再打擾公會，21:40 照樣抓",
+                  rc == 0 and asked and s.get("complete") is True and run("13:50", closed={t4})[:2] == (0, False)
+                  and run("18:50", closed={t4})[:2] == (0, False) and run("21:40")[:2] == (0, True))
+            out.unlink()
+            check("早上今天那頁沒開、昨天又連不上 → 不算完整，13:50 再抓", run("07:40", bad={t3}, closed={t4})[2].get("complete") is False
+                  and run("13:50", closed={t4})[:2] == (0, True))
+            out.unlink()
+            check("晚上了今天那頁還認不得（可能改版）→ 不算完整，23:00 再抓", run("21:40", closed={t4})[2].get("complete") is False
+                  and run("23:00")[:2] == (0, True))
+            check("查到的比上一份快照還舊 → 回報失敗、不算完整", run("13:55", closed={t4}, args=())[0] == 1
+                  and load_json(out).get("complete") is False)
+            out.unlink()
+            check("23:00 那次拖過午夜才抓完 → 不算完整（隔天早上照樣抓）",
+                  run("00:01", day=5, args=())[2].get("complete") is False
+                  and run("00:01", day=5, closed={t4}, args=())[2].get("complete") is False)
+            os.environ["STOCK_SELFTEST"] = "1"
+            check("排程試跑（沙盒）不會因為已經抓過就跳過", run("23:10")[1])
+    finally:
+        g.update(keep)
+        os.environ.pop("STOCK_SELFTEST", None)
+        if env is not None:
+            os.environ["STOCK_SELFTEST"] = env
     print(f"結果：{sum(results)} PASS、{len(results) - sum(results)} FAIL")
     return 0 if all(results) else 1
 
 
 # ---------------------------------------------------------------- 主流程
+def now_tw() -> datetime:
+    return datetime.now(TW_TZ)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="全市場基金官方淨值快照（給戰情室「更新本月數字」的基金帶入）")
     ap.add_argument("--dry-run", action="store_true", help="照抓、只印摘要（日期、檔數），不寫檔")
     ap.add_argument("--out", default=str(OUT), help="輸出檔（預設 data/trades/fund_navs.json）")
+    ap.add_argument("--if-needed", action="store_true", help="這一段時間已經完整抓到過就不連網、直接結束（排程用）")
     ap.add_argument("--selftest", action="store_true", help="不連網，用假資料檢查解析與合併")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -294,6 +418,9 @@ def main(argv=None) -> int:
     out_path = Path(a.out)
     today = taiwan_today()
     prev = load_json(out_path)
+    if a.if_needed and not os.environ.get("STOCK_SELFTEST") and got_this_period(prev, now_tw()):
+        print(f"ℹ️ 基金淨值 {str(prev.get('fetched_at'))[11:16]} 已經完整抓到（最新淨值日 {prev.get('as_of')}），這次不用補抓。")
+        return 0
     t0 = time.time()
     # 排程試跑（沙盒）只查一天就好：目的是確認程式跑得起來，不必每次都查四天
     need = 1 if os.environ.get("STOCK_SELFTEST") else NEED_DAYS
@@ -305,13 +432,18 @@ def main(argv=None) -> int:
     if need == NEED_DAYS and len(navs) < MIN_FUNDS:
         print(f"❌ 公會只回 {len(navs)} 檔基金（平常四千多檔），頁面格式可能改了：舊的快照不動")
         return 1
+    newest = max(days) if days else ""
+    stale = bool(why) and bool(prev.get("as_of")) and newest < str(prev.get("as_of"))[:10]
+    now = now_tw()
     merged, n_keep, n_drop = merge(navs, prev, today)
     as_of = max(v["date"] for v in merged.values())
     snap = {
         "_說明": "全市場基金官方淨值快照（fund_nav_snapshot.py 寫的，戰情室只讀）。公開資料，不含持股。"
                  "navs 的鍵是受益憑證代號；nav＝淨值、date＝這個淨值是哪一天的、cur＝計價幣別。",
         "as_of": as_of,
-        "fetched_at": datetime.now(TW_TZ).strftime("%Y-%m-%dT%H:%M:%S"),
+        "fetched_at": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        # False＝有哪天沒查到、或抓到一半過了午夜（不可以讓隔天早上以為抓過了）；下一個補抓的時刻會再抓一次
+        "complete": now.date() == today and is_complete(why, today, now) and not stale,
         "source": "投信投顧公會 基金淨值（日）",
         "days": days,
         "navs": dict(sorted(merged.items())),
@@ -320,8 +452,6 @@ def main(argv=None) -> int:
         write_json(out_path, snap)
     if why:
         print(f"ℹ️ 有一天沒查到（{why}），其他天照樣更新")
-    newest = max(days) if days else ""
-    stale = bool(why) and bool(prev.get("as_of")) and newest < str(prev.get("as_of"))[:10]
     if stale:
         # 最近幾天都連不上、只查到比上一份快照還舊的日子：照樣寫（不會倒退），但回傳失敗讓排程知道
         print(f"❌ 最近幾天公會都查不到（{why}），這次只查到 {newest}，比上一份快照（{prev.get('as_of')}）還舊")

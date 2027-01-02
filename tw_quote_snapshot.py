@@ -23,6 +23,7 @@
   py -3 -X utf8 tw_quote_snapshot.py --force     # 不管是不是最新都重抓
   py -3 -X utf8 tw_quote_snapshot.py --dry-run   # 照抓、只印摘要（日期、檔數），不寫檔
   py -3 -X utf8 tw_quote_snapshot.py --out 路徑  # 寫到別處（測試用）
+  py -3 -X utf8 tw_quote_snapshot.py --selftest  # 不連網，檢查「上櫃落後幾個交易日」算得對不對
   py -3 -X utf8 local_runner.py run tw_quotes --no-git   # 用排程的方式跑一次
 """
 from __future__ import annotations
@@ -79,7 +80,7 @@ def _d(s) -> date | None:
 
 
 def weekdays_between(d1: date, d2: date) -> int:
-    """d1 之後到 d2（含）有幾個週一～五（粗略當成交易日數；遇到國定假日會多算，寧可晚一點吵）"""
+    """d1 之後到 d2（含）有幾個週一～五（遇到國定假日會多算；要準的用 trading_lag）"""
     n, x = 0, d1
     while x < d2:
         x += timedelta(days=1)
@@ -163,6 +164,32 @@ def fetch_twse(session: requests.Session, today: date) -> tuple[date | None, dic
                 break                               # 有回應（不管有沒有資料）→ 不用重試，換前一天
         d -= timedelta(days=1)
     return None, {}, why or f"往回 {MAX_BACK} 天都沒有上市行情"
+
+
+def twse_closed(session: requests.Session, d: date) -> bool:
+    """那一天證交所是不是休市：只有證交所明講「沒有符合條件的資料」才算；連不上、回別的都當成有開盤（寧可多吵一次）"""
+    try:
+        j = session.get(TWSE_URL.format(ymd=d.strftime("%Y%m%d")), timeout=20).json()
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(j, dict) and "沒有符合條件的資料" in str(j.get("stat")) and not parse_twse(j, d)
+
+
+def trading_lag(session: requests.Session, d1: date, d2: date) -> int:
+    """d1 之後到 d2（含）有幾個交易日（d2 是上市有行情的那天，一定算）。
+    2026-12-28 誤報過：12/25 休市，上櫃 14:40 還停在 12/24 是正常的晚一點更新，卻被算成落後 2 天。
+    所以算出來 2 天以上時，中間的週一～五逐日問證交所有沒有開盤（颱風假這種臨時休市也認得；平常不會多連線）"""
+    lag = weekdays_between(d1, d2)
+    if lag < 2 or (d2 - d1).days > 20:              # 差太多天不用問了，一定有問題
+        return lag
+    d = d2 - timedelta(days=1)
+    while d > d1:
+        if d.weekday() < 5:
+            time.sleep(TWSE_GAP)                    # 證交所限流
+            if twse_closed(session, d):
+                lag -= 1
+        d -= timedelta(days=1)
+    return lag
 
 
 def roc_date(s) -> date | None:
@@ -255,13 +282,86 @@ def merge(tw_day: date, tw_q: dict, tp_day: date | None, tp_q: dict, tp_why: str
     }, n_stale, n_drop
 
 
+# ---------------------------------------------------------------- 自我檢查（不連網）
+def selftest() -> int:
+    global TWSE_GAP
+    results = []
+
+    def check(name, ok):
+        results.append(ok)
+        print(("PASS  " if ok else "FAIL  ") + name)
+
+    class Fake:
+        """假的證交所：closed 裡的日子說沒有資料、down 裡的連不上、odd 裡的回看不懂的話，其他天有開盤"""
+        def __init__(self, closed=(), down=(), odd=()):
+            self.closed, self.down, self.odd, self.asked = set(closed), set(down), set(odd), []
+
+        def get(self, url, timeout=0):
+            ymd = url.split("date=")[1][:8]
+            d = date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:]))
+            self.asked.append(d)
+            if d in self.down:
+                raise OSError("測試：連不上")
+            self.d = d
+            return self
+
+        def json(self):
+            if self.d in self.closed:
+                return {"stat": "很抱歉，沒有符合條件的資料!"}
+            if self.d in self.odd:
+                return {"stat": "系統忙碌中"}
+            return {"stat": "OK", "tables": [{"fields": ["證券代號", "證券名稱", "收盤價"], "data": [["0099X", "假想", "10"]]}]}
+
+    gap, TWSE_GAP = TWSE_GAP, 0
+    try:
+        thu, fri, mon, tue = date(2026, 12, 24), date(2026, 12, 25), date(2026, 12, 28), date(2026, 12, 29)
+        f = Fake(closed=[fri])
+        check("12/28 那次誤報：中間 12/25 休市 → 只落後 1 個交易日", trading_lag(f, thu, mon) == 1 and f.asked == [fri])
+        check("元旦連假：12/31 → 1/4 也只落後 1 個", trading_lag(Fake(closed=[date(2027, 1, 1)]), date(2026, 12, 31), date(2027, 1, 4)) == 1)
+        lny = [date(2027, 2, n) for n in range(2, 11)]
+        check("春節：2/1 → 2/11 只落後 1 個", trading_lag(Fake(closed=lny), date(2027, 2, 1), date(2027, 2, 11)) == 1)
+        check("真的落後 2 天（中間有開盤）→ 照樣抓得到", trading_lag(Fake(), date(2026, 12, 21), date(2026, 12, 23)) == 2
+              and trading_lag(Fake(closed=[fri]), thu, tue) == 2)
+        check("中間那天問不到、或回看不懂的話 → 當成有開盤（寧可多吵一次）", trading_lag(Fake(down=[fri]), thu, mon) == 2
+              and trading_lag(Fake(odd=[fri]), thu, mon) == 2)
+        f = Fake()
+        check("平常（落後 0、1 天）不會多連線", trading_lag(f, mon, mon) == 0 and trading_lag(f, mon, tue) == 1 and not f.asked)
+        check("差超過 20 天 → 不問了、照樣算落後", trading_lag(f, date(2026, 11, 2), mon) >= 2 and not f.asked)
+
+        # 整條主流程：假的證交所、櫃買中心，寫暫存檔
+        import contextlib
+        import io
+        import tempfile
+        g = globals()
+        keep = {k: g[k] for k in ("make_session", "taiwan_today", "fetch_tpex")}
+
+        def run_main(tw_day, otc_day, closed=()):
+            def tpex(_s):
+                return otc_day, {"0099Y": {"name": "假想櫃", "close": 1.0, "market": "OTC", "date": otc_day.isoformat()}}, ""
+            g.update(make_session=lambda: Fake(closed=closed), taiwan_today=lambda: tw_day, fetch_tpex=tpex)
+            try:
+                with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                    return main(["--force", "--out", str(Path(tmp) / "q.json")])
+            finally:
+                g.update(keep)
+        check("主流程：12/28 上櫃還停在 12/24、中間休市 → 不算失敗", run_main(mon, thu, [fri]) == 0)
+        check("主流程：上櫃真的落後 2 個交易日 → 回報失敗", run_main(date(2026, 12, 23), date(2026, 12, 21)) == 1)
+    finally:
+        TWSE_GAP = gap
+    print(f"結果：{sum(results)} PASS、{len(results) - sum(results)} FAIL")
+    return 0 if all(results) else 1
+
+
 # ---------------------------------------------------------------- 主流程
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="台股全市場收盤價快照（給戰情室「更新本月數字」的台股帶入）")
     ap.add_argument("--force", action="store_true", help="不管是不是最新都重抓")
     ap.add_argument("--dry-run", action="store_true", help="照抓、只印摘要（日期、檔數），不寫檔")
     ap.add_argument("--out", default=str(OUT), help="輸出檔（預設 data/trades/tw_quotes.json）")
+    ap.add_argument("--selftest", action="store_true", help="不連網，檢查上櫃落後天數的算法")
     a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
 
     out_path = Path(a.out)
     today = taiwan_today()
@@ -318,7 +418,7 @@ def main(argv=None) -> int:
     # 上櫃的價落後上市 2 個交易日以上（不管是連不上、還是櫃買中心一直回舊日期）→ 回傳失敗，讓排程推播
     last_otc = max((_d(q.get("date")) for q in snap["quotes"].values() if q.get("market") == "OTC" and _d(q.get("date"))),
                    default=None)
-    lag = weekdays_between(last_otc, tw_day) if last_otc else 99
+    lag = trading_lag(session, last_otc, tw_day) if last_otc else 99
     if lag >= 2:
         print(f"❌ 上櫃收盤價停在 {last_otc or '（完全沒有）'}，已經落後上市 {lag if last_otc else '很多'} 個交易日")
         return 1
